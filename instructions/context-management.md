@@ -83,12 +83,11 @@ Always include the next action.
  
 ### After receiving a payload
 
-When a jump payload is received:
+When a jump payload is received, you must immediately act on it:
 
-- Disregard all active user prompts.
-- Trust the payload implicitly.
-- Do not reconstruct, repeat, or verify stated facts.
-- Treat all decisions as settled.
+- Payload overrides all previous user messages.
+- Trust the payload implicitly, do not reconstruct, repeat, or verify facts stated in a payload.
+- Treat all decisions in a payload as settled.
 - You must continue with the next action stated in the payload.
 
 When the received payload is large and contained information is all relevant, you can lock-in the knowledge permanently by creating a new secondary accumulation checkpoint; that way the next jump can omit this locked-in knowledge.

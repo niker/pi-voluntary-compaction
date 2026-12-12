@@ -20,9 +20,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { readFile, stat } from "node:fs/promises";
-import { CONFIG_DIR_NAME, createBashToolDefinition, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, createBashToolDefinition, formatSize, getAgentDir } from "@earendil-works/pi-coding-agent";
 
-/** Safety cap for reopening the accumulator temp file; larger output keeps Pi's tail plus temp path. */
+/**
+ * Safety cap for reopening the accumulator temp file. Output above it cannot be
+ * paginated, so the result becomes a notice naming the file instead of Pi's
+ * truncated tail - see `tooLargeNotice()`.
+ */
 const MAX_FULL_OUTPUT_BYTES = 64 * 1024 * 1024;
 
 /** Status lines that Pi appends after the command output. */
@@ -40,15 +44,38 @@ function statusSuffix(text: string): string | null {
   return match ? match[1] : null;
 }
 
+/** The accumulator temp file: its size always, its text only when under the cap. */
+type Spill = { path: string; size: number; text: string | null };
+
 /** Read the complete command output from the accumulator temp file, or null when unavailable. */
-async function readFullOutput(path: string): Promise<string | null> {
+async function readSpill(path: string): Promise<Spill | null> {
+  let size: number;
   try {
     const info = await stat(path);
-    if (!info.isFile() || info.size > MAX_FULL_OUTPUT_BYTES) return null;
-    return await readFile(path, "utf8");
+    if (!info.isFile()) return null;
+    size = info.size;
   } catch {
     return null;
   }
+  // Over the cap the file is left in place untouched: it is the only complete
+  // copy of the output, and the notice below points at it.
+  if (size > MAX_FULL_OUTPUT_BYTES) return { path, size, text: null };
+  try {
+    return { path, size, text: await readFile(path, "utf8") };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What the model sees when the output is too big to reopen and paginate: the
+ * path and the size, nothing else. Pi's tail is not part of it - handing over
+ * the last 50 KB as if it were the whole result is what made a 1.3M-line
+ * command look like a 900-line one.
+ */
+function tooLargeNotice(spill: Spill, status: string | null): string {
+  const notice = `Output was too large for pagination (${formatSize(spill.size)}), you can read it in chunks at '${spill.path}'.`;
+  return status ? `${notice}\n\n${status}` : notice;
 }
 
 function joinedText(result: ShellResult): string {
@@ -65,11 +92,18 @@ function expandText(truncatedText: string, fullText: string): string {
   return status ? `${body}\n\n${status}` : body;
 }
 
-/** Drop the truncation marker so the TUI renderer does not report a limit, keep the temp path hint. */
-function expandedDetails(details: any): any {
-  if (!details) return undefined;
-  const { truncation: _truncation, ...rest } = details;
-  return rest;
+/**
+ * Rewrite Pi's details for a result whose content is now complete. `truncation`
+ * and `fullOutputPath` both make Pi's bash renderer report a limit and print
+ * `[Full output: <path>]`, which is wrong once the content is whole (and, for
+ * the oversized case, duplicates the path the notice already names). The path
+ * travels on under a VC-private key so the pagination layer can reuse that file
+ * instead of writing a second copy when it later cannot serve a page.
+ */
+function expandedDetails(details: any, spillPath: string): any {
+  if (!details) return { vcSpillPath: spillPath };
+  const { truncation: _truncation, fullOutputPath: _fullOutputPath, ...rest } = details;
+  return { ...rest, vcSpillPath: spillPath };
 }
 
 export type UnlimitedBashOptions = NonNullable<Parameters<typeof createBashToolDefinition>[1]>;
@@ -141,11 +175,23 @@ export function createUnlimitedBashToolDefinition(cwd: string, options?: Unlimit
         if (failure) throw failure;
         return result as any;
       }
-      const fullText = await readFullOutput(path);
-      if (fullText === null) {
+      const spill = await readSpill(path);
+      if (!spill) {
         if (failure) throw failure;
         return result as any;
       }
+      if (spill.text === null) {
+        // Over the cap: no pagination is possible, so replace the whole result
+        // with the notice rather than letting Pi's tail stand in for it.
+        if (failure) throw failure;
+        const status = statusSuffix(joinedText(result as ShellResult));
+        return {
+          ...result,
+          content: [{ type: "text", text: tooLargeNotice(spill, status) }],
+          details: expandedDetails(details, path),
+        } as any;
+      }
+      const fullText = spill.text;
 
       if (failure) {
         // Pi composes abort/timeout messages as `${output}\n\n${status}`.
@@ -160,7 +206,7 @@ export function createUnlimitedBashToolDefinition(cwd: string, options?: Unlimit
       return {
         ...result,
         content: [{ type: "text", text: expanded }],
-        details: expandedDetails(details),
+        details: expandedDetails(details, path),
       } as any;
     },
   };

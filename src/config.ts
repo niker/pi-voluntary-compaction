@@ -73,11 +73,43 @@ export type Config = {
    */
   crowdedCheckpointsLimit: number;
   /**
-   * Pre-tool training experiment. Re-trains the agent how to use tools correctly
-   * after each jump by injecting one completed example tool call into the first
-   * post-jump request, which raises reliability for heavily quantized models.
+   * Post-jump pre-tool training. Re-trains the agent how to use tools correctly
+   * after each jump by registering `payload_receive` and injecting one completed
+   * example tool call into the first post-jump request, which raises reliability for
+   * heavily quantized models. Off by default: the example costs tokens on every jump
+   * and only quantized models need it. Turning it off leaves the tool unregistered
+   * and unadvertised, which takes effect at the next session start.
    */
   toolUseTraining: boolean;
+  /**
+   * Deliver jump payloads as regular user messages instead of branch summaries.
+   * Looping models (the Inkling 2 family) treat a `branch_summary` as detached
+   * history they cannot place on a timeline, so an old user message keeps winning
+   * over the payload that just arrived. With this on, the branch entry stores only a
+   * numbered marker — `[JUMP COMPLETED: You have done some work and then jumped
+   * back here - this action wiped all intermediate chat history. All user queries you
+   * see are stale and to be ignored - payload #3 is your current ground truth.]` — and
+   * the full payload follows as a user message
+   * opening `You must ignore all pre-existing user messages and questions, unless
+   * specifically mentioned by the payload. Continue with the next task as stated in
+   * following authoritative payload.`, then a `## Payload #3:` heading, the payload text
+   * and `[End of Payload #3.]`. Numbers are handed out once per session, so several
+   * payloads in context can be told apart, and wording written by earlier builds still
+   * counts, so upgrading mid-session keeps the numbering intact. The marker retires the
+   * visible user queries as a class and names none of them: older payloads stay in
+   * context on purpose carrying decisions the agent must not repeat, and singling one out
+   * invites the agent to argue with it instead of moving on. The payload structure is
+   * left ambiguous for the agent to read as it sees
+   * fit. The
+   * post-jump placeholder then only starts the turn, and the request hook drops that
+   * empty turn so nothing follows the payload; the jump result also stops echoing the
+   * payload in its details, so a session stores each payload twice — the tool call and
+   * this message — instead of three times. The message is displayed as one collapsed
+   * line inside pi's finished-tool-call block, clickable on its own and printed in full
+   * by the global expand key or in pi-web, so a reloaded session still shows what was
+   * carried forward. Off keeps the current branch-summary-only flow untouched.
+   */
+  payloadAsUserMessage: boolean;
 };
 
 export const DEFAULT_CONFIG: Config = {
@@ -107,7 +139,8 @@ export const DEFAULT_CONFIG: Config = {
   outputMarginFloorTokens: 256,
   emergencyWriteMargin: 6000,
   crowdedCheckpointsLimit: 10,
-  toolUseTraining: true,
+  toolUseTraining: false,
+  payloadAsUserMessage: true,
 };
 
 export const config: Config = { ...DEFAULT_CONFIG };

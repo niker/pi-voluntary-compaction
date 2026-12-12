@@ -1,9 +1,10 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unwatchFile, watchFile, writeFileSync, type Stats } from "node:fs";
-import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
+import { randomBytes, randomUUID } from "node:crypto";
+import { homedir, tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { dirname, extname, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry, SessionManager } from "@earendil-works/pi-coding-agent";
-import { matchesKey, Text } from "@earendil-works/pi-tui";
+import { matchesKey, MouseRegion, Text } from "@earendil-works/pi-tui";
 import { Type, type Message, type Static } from "@earendil-works/pi-ai";
 import { config, DEFAULT_CONFIG, type Config } from "./config.js";
 import {
@@ -17,6 +18,7 @@ import {
   type ReadFileRange,
 } from "./output-stream.js";
 import { createUnlimitedBashToolDefinition } from "./unlimited-bash.js";
+import { expandCodemodeToolResult } from "./codemode-output.js";
 
 type PendingJump = { target: string; checkpointId: number; payload: string; taskCompleted: boolean; subagent: boolean; autoResume: boolean };
 type PendingJumpOffer = { target: string; checkpointId: number; payload: string; allowed: boolean };
@@ -32,6 +34,12 @@ type BufferedToolOutput = {
   // carried the post-jump size advisory. Both are branch membership probes, not IDs.
   carrierToolCallId: string;
   sizeNoticeToolCallId?: string;
+  // File the output already lives in (Pi's bash/codemode spill), so an output that
+  // cannot be paginated is handed over by path without writing a second copy.
+  backingFile?: string;
+  // File written by `dumpUnpaginableOutput()`; reused by later attempts on the same output.
+  dumpedFile?: string;
+  maxLineTokensCache?: number;
 };
 type ClippedRead = { offset: number; requestedLines?: number; actualLines: number };
 const EXTENSION_TYPE = "pi-voluntary-compaction";
@@ -82,13 +90,15 @@ const streamedMutationNameSignal = (toolName: unknown): boolean | null => {
   if (FILE_MUTATING_TOOL_NAMES.some((name) => name.startsWith(toolName))) return null;
   return false;
 };
-// A headless session is a spawned child. The header's parentSession is
-// necessary but not sufficient: branched or forked main sessions inherit a
-// parentSession too, and server-hosted sessions report hasUI=false like
-// children do. The short fresh history guards the header path; the decisive
-// signal is the pi-subagents prompt marker, visible at before_agent_start.
-// The bound must stay above the handful of bootstrap entries a fresh child
-// carries at session_start.
+// A headless session is one that cannot deliver a turn the client did not ask for.
+// That is every print-mode process (`pi -p`, `--mode json`, and any launch without a
+// TTY) plus every spawned pi-subagents child. Pi's own `ctx.mode` decides the first
+// half; the header's parentSession is necessary but not sufficient for the second:
+// branched or forked main sessions inherit a parentSession too, and server-hosted
+// sessions report hasUI=false like children do. The short fresh history guards the
+// header path and the pi-subagents prompt marker, visible at before_agent_start,
+// settles the remaining ambiguous cases. The bound must stay above the handful of
+// bootstrap entries a fresh child carries at session_start.
 const HEADLESS_MAX_START_ENTRIES = 16;
 // Prompt markers pi-subagents writes into every child prompt (replace mode
 // adds "You are a pi coding agent sub-agent", append mode adds
@@ -107,7 +117,13 @@ interface HeadlessLatch {
   identity: string;
   detectedAt: string;
   source: string;
-  signals: { parentSession: boolean; hasUI: boolean; startEntries: number; marker: boolean };
+  signals: {
+    parentSession: boolean;
+    hasUI: boolean;
+    startEntries: number;
+    marker: boolean;
+    mode: string | undefined;
+  };
 }
 const headlessSessions = new Map<string, HeadlessLatch>();
 // Identity strings recorded in the durable detection entry so a session file
@@ -257,7 +273,13 @@ function jumpPayloadError(payload: string): string | undefined {
   if (trimmed.length < MIN_PAYLOAD_CHARS) return `The payload is too short (${trimmed.length} characters). It must preserve relevant knowledge since the checkpoint and include planned next steps. Expand it and call the jump tool again; no jump was performed.`;
   return undefined;
 }
-const payloadResult = (text: string, payload: string) => ({ content: [{ type: "text" as const, text }], details: { payload } });
+const payloadResult = (text: string, payload: string) => ({
+  content: [{ type: "text" as const, text }],
+  // Nothing reads these details, and `payloadAsUserMessage` already stores the payload
+  // as the injected user message, so echoing it here would write a third copy of every
+  // payload to the session file. Off keeps the entry exactly as it was.
+  details: config.payloadAsUserMessage ? {} : { payload },
+});
 
 function isImageReadPath(input: string, cwd: string): boolean {
   try {
@@ -497,6 +519,61 @@ function outputPageWithinBudget(
   return null;
 }
 
+// Pagination is strictly line-based, so one line larger than the page budget is
+// atomic: no offset or limit can deliver part of it. Jumping frees workspace but
+// never shrinks the line, so the only recovery is a file the agent can slice with
+// `sed -n`/`cut` - not another doomed pagination attempt.
+function maxLineTokenCount(output: BufferedToolOutput): number {
+  if (output.maxLineTokensCache === undefined) {
+    let largest = 0;
+    for (const line of textLines(contentText(output.content))) {
+      const tokens = estimateLineTokens(line);
+      if (tokens > largest) largest = tokens;
+    }
+    output.maxLineTokensCache = largest;
+  }
+  return output.maxLineTokensCache;
+}
+
+function chunkedFileNotice(path: string): string {
+  return `Output contained excessively long line and can't be paginated, you can read it in chunks at '${path}'.`;
+}
+
+async function dumpUnpaginableOutput(output: BufferedToolOutput): Promise<string | null> {
+  for (const path of [output.backingFile, output.dumpedFile]) {
+    if (path && existsSync(path)) return path;
+  }
+  const path = join(tmpdir(), `pi-vc-output-${randomBytes(8).toString("hex")}.txt`);
+  try {
+    await writeFile(path, contentText(output.content), "utf8");
+    output.dumpedFile = path;
+    return path;
+  } catch {
+    return null;
+  }
+}
+
+// Returns the chunked-file notice when this output can never be paginated, or null
+// to keep the usual "jump and retry" advice. `atHoldTime` is the stricter question:
+// a retrieve call budgets against live workspace alone (no configured cap), so a
+// line that could still fit in the largest workspace this session can free must get
+// its chance instead of being dumped unseen. Once pagination has already refused the
+// page, a line over the configured maximum will never fit and is dumped right away.
+async function unpaginableOutputNotice(
+  output: BufferedToolOutput,
+  ctx: ExtensionContext,
+  atHoldTime: boolean,
+): Promise<string | null> {
+  const lineTokens = maxLineTokenCount(output);
+  if (lineTokens <= config.maxToolOutputTokens) return null;
+  if (atHoldTime) {
+    const bestCase = maxAdvisoryWorkspaceTokens(ctx);
+    if (bestCase === null || lineTokens <= bestCase) return null;
+  }
+  const path = await dumpUnpaginableOutput(output);
+  return path ? chunkedFileNotice(path) : null;
+}
+
 function renderJumpCall(toolName: string, args: any, theme: any, context: any): Text {
   const target = Number.isFinite(args?.target) ? `#${args.target}` : "#?";
   const payload = typeof args?.payload === "string" ? args.payload : "";
@@ -509,8 +586,9 @@ function renderJumpCall(toolName: string, args: any, theme: any, context: any): 
 }
 
 function renderJumpResult(result: any, _options: { expanded: boolean }, _theme: any): Text {
-  // The branch summary carries the payload after the jump; keep the result
-  // compact so expanding it does not print the same payload a second time.
+  // With the feature off the branch summary carries the payload, and with it on the
+  // injected payload message does; either way keep the result compact so expanding it
+  // does not print the same payload a second time.
   const text = result.content?.find((part: any) => part.type === "text")?.text ?? "";
   return new Text(text, 0, 0);
 }
@@ -914,6 +992,23 @@ function advisoryWorkspaceTokens(ctx: ExtensionContext): number | null {
   return Math.max(0, raw - reasoningReserve - ADVISORY_ENVELOPE_RESERVE_TOKENS);
 }
 
+// The largest advisory budget this session could ever offer: the retrieval budget of an
+// emptied branch minus what a jump cannot free (system prompt, tool definitions, the
+// opening exchange). A jump frees conversation, never a line, so this is the only
+// budget a "jump and retry" hint can honestly promise - advice pointing above it is
+// unactionable, and that output belongs in a file instead.
+function maxAdvisoryWorkspaceTokens(ctx: ExtensionContext): number | null {
+  const usage = ctx.getContextUsage();
+  if (!usage || usage.contextWindow <= 0) return null;
+  const window = usage.contextWindow;
+  const reasoningReserve = Math.floor(window * reasoningBufferPercentFor(ctx) / 100);
+  const fixedPrefix = unaffectablePrefixTokens(ctx);
+  return Math.max(0, Math.floor(
+    window * hardThresholdPercentFor(ctx) / 100 - reasoningReserve
+    - ADVISORY_ENVELOPE_RESERVE_TOKENS - fixedPrefix,
+  ));
+}
+
 const CHECKPOINT_ENTRY_TYPE = "pi-voluntary-compaction-checkpoint";
 const CHECKPOINT_VISIBILITY_ENTRY_TYPE = "pi-voluntary-compaction-checkpoint-visibility";
 const HEADLESS_SESSION_ENTRY_TYPE = "pi-voluntary-compaction-headless-session";
@@ -1183,18 +1278,121 @@ function headlessFallbackJumpTarget(
   return emergency;
 }
 
+// A context can become stale while switching sessions, and print mode disposes
+// the runtime as soon as its prompt resolves. Every ctx accessor then throws, so
+// probe liveness through a getter before using it from a deferred callback.
+function ctxHasUI(ctx: ExtensionContext): boolean {
+  try {
+    return ctx.hasUI;
+  } catch {
+    return false;
+  }
+}
+
+// A disposed session has no live run to wait for, so treat a stale ctx as idle.
+function ctxIsIdle(ctx: ExtensionContext): boolean {
+  try {
+    return ctx.isIdle();
+  } catch {
+    return true;
+  }
+}
+
+// `mode` is the only signal Pi exposes that encodes how the process was launched:
+// "print" for `pi -p` and for every launch without a TTY (piped stdin or stdout),
+// "json" for the same single-pass run with an JSON event encoding, "tui" and "rpc"
+// for hosts that stay alive after a turn. It is a getter that throws on a replaced
+// or reloaded ctx, and older harnesses do not expose it at all, so read it here.
+function ctxMode(ctx: ExtensionContext): string | undefined {
+  try {
+    return ctx.mode;
+  } catch {
+    return undefined;
+  }
+}
+
+// Print and json return as soon as their awaited prompt settles (the mode disposes
+// the runtime and the caller exits), so a proactive turn the client did not ask for
+// has no listener: they must run under the headless contract. rpc keeps its event
+// stream open indefinitely and tui always has interactive input, so both can deliver
+// a post-jump continuation and must not latch.
+function isHeadlessMode(mode: string | undefined): boolean {
+  return mode === "print" || mode === "json";
+}
+
+function safeNotify(
+  ctx: ExtensionContext,
+  message: string,
+  kind: "error" | "warning" = "error",
+): void {
+  try {
+    if (ctx.hasUI) ctx.ui.notify(message, kind);
+  } catch {
+    // Stale ctx after session replacement or reload: nothing to notify.
+  }
+}
+
 function branchWithCheckpointVisibilitySnapshot(
   pi: ExtensionAPI,
   sm: SessionManager,
   targetId: string,
   checkpointId: number,
   payload: string,
+  log?: (hook: string, details: Record<string, unknown>) => void,
 ): void {
   const visibleCheckpointIds = checkpointEntries(sm)
     .map(({ checkpoint }) => checkpoint.id)
     .filter((id) => id <= checkpointId);
-  sm.branchWithSummary(targetId, `(payload)\n${payload}`, undefined, true);
-  pi.appendEntry(CHECKPOINT_VISIBILITY_ENTRY_TYPE, { checkpointIds: visibleCheckpointIds });
+  // A looping model places a user message on a timeline and leaves a branch summary
+  // outside of one, so `payloadAsUserMessage` splits the two roles: the branch keeps
+  // a numbered marker and the payload itself arrives as the user message appended
+  // right behind it. Off writes exactly what it wrote before.
+  const asUserMessage = config.payloadAsUserMessage;
+  const payloadNumber = asUserMessage ? nextPayloadNumber(sm) : 0;
+  sm.branchWithSummary(
+    targetId,
+    asUserMessage ? payloadBranchMarker(payloadNumber) : `(payload)\n${payload}`,
+    undefined,
+    true,
+  );
+  if (asUserMessage) {
+    // Written after the branch write because that write moves the leaf: the payload
+    // becomes the marker's child, which is what puts it directly behind the marker
+    // in a rebuilt context and ahead of the post-jump advisory and its example call.
+    // `display: true` keeps the payload findable by a human after a reload — a hidden
+    // entry leaves the transcript showing only the one-line marker, while the model
+    // still receives it as a user turn either way; the details let the renderer label
+    // it and later jumps count it. This is a direct SessionManager write, not harness
+    // input: no `input` event fires, so unlike a real user query it never arms the
+    // automatic checkpoint that would otherwise sit between the jump and its payload.
+    try {
+      sm.appendCustomMessageEntry(
+        PAYLOAD_MESSAGE_TYPE,
+        payloadUserMessageText(payloadNumber, payload),
+        true,
+        { payloadNumber, checkpointId },
+      );
+    } catch (error) {
+      // The branch already moved. Report the loss instead of failing the jump.
+      log?.("payload_user_message_dropped", {
+        checkpointId,
+        payloadNumber,
+        error: String(error),
+      });
+    }
+  }
+  try {
+    pi.appendEntry(CHECKPOINT_VISIBILITY_ENTRY_TYPE, { checkpointIds: visibleCheckpointIds });
+  } catch (error) {
+    // The branch write already succeeded; only the runtime-bound append can
+    // fail. Persist the same entry through the SessionManager so a later resume
+    // still sees which checkpoints were listed at jump time.
+    log?.("checkpoint_visibility_entry_stale_ctx", {
+      checkpointId,
+      error: String(error),
+    });
+    sm.appendCustomEntry(CHECKPOINT_VISIBILITY_ENTRY_TYPE, { checkpointIds: visibleCheckpointIds });
+  }
 }
 
 function latestMeaningfulNode(sm: SessionManager): string {
@@ -1261,7 +1459,7 @@ const CONFIG_KEYS: (keyof Config)[] = [
   "softThresholdPercent", "hardThresholdPercent", "headlessSoftThresholdPercent", "headlessHardThresholdPercent", "headlessAutoJumpMaxWorkspacePercent", "workspaceReasoningBufferPercent", "maxToolOutputTokens", "minimumJumpDistance", "softMessage",
   "hardReasoningMessage", "hardNonReasoningMessage", "instructions",
   "advertiseVoluntaryCompaction", "afterTaskCompaction", "outputMarginFloorTokens", "emergencyWriteMargin",
-  "crowdedCheckpointsLimit", "toolUseTraining",
+  "crowdedCheckpointsLimit", "toolUseTraining", "payloadAsUserMessage",
 ];
 type ConfigOverrides = Partial<Config>;
 
@@ -1311,7 +1509,8 @@ function validConfig(value: any): value is Config {
     && value.crowdedCheckpointsLimit <= 1000
     // A stored config predating this key keeps the default instead of losing every
     // other override, so only a present value has to be boolean.
-    && (value.toolUseTraining === undefined || typeof value.toolUseTraining === "boolean");
+    && (value.toolUseTraining === undefined || typeof value.toolUseTraining === "boolean")
+    && (value.payloadAsUserMessage === undefined || typeof value.payloadAsUserMessage === "boolean");
 }
 
 function validOverrides(value: any): value is ConfigOverrides {
@@ -1327,6 +1526,7 @@ function validOverrides(value: any): value is ConfigOverrides {
     if (key === "maxToolOutputTokens") return typeof item === "number" && Number.isSafeInteger(item) && item >= 1;
     if (key === "advertiseVoluntaryCompaction") return typeof item === "boolean";
     if (key === "toolUseTraining") return typeof item === "boolean";
+    if (key === "payloadAsUserMessage") return typeof item === "boolean";
     if (key === "afterTaskCompaction") return item === "denied" || item === "allowed";
     // Token counts are not percentages: validate before the generic 0-100 branch.
     if (key === "outputMarginFloorTokens") {
@@ -1409,6 +1609,79 @@ function loadSavedConfig(ctx: ExtensionContext): void {
 }
 
 /**
+ * One config source, lowest precedence first. `values` holds only the keys that source sets,
+ * exactly as `loadSavedConfig` reads them: a missing or invalid file contributes nothing, an
+ * untrusted project's file is never read, and a session entry that reverted every key to its
+ * default is empty. The settings screen lists these tags so a value can be traced to the layer
+ * that decided it.
+ */
+type ConfigSource = { tag: "DEF" | "GLO" | "PRJ" | "SES"; values: Partial<Config> };
+
+function configSources(ctx: ExtensionContext): ConfigSource[] {
+  const sources: ConfigSource[] = [{ tag: "DEF", values: DEFAULT_CONFIG }];
+  const global = readConfigFile(join(homedir(), ".pi", "agent", "settings.json"));
+  if (global && Object.keys(global).length) sources.push({ tag: "GLO", values: global });
+  if (ctx.isProjectTrusted()) {
+    const project = readConfigFile(join(ctx.cwd, ".pi", "settings.json"));
+    if (project && Object.keys(project).length) sources.push({ tag: "PRJ", values: project });
+  }
+  const session = sessionOverrides(ctx);
+  if (Object.keys(session).length) sources.push({ tag: "SES", values: session });
+  return sources;
+}
+
+/**
+ * The value a key holds at each source that changes it, lowest precedence first; the last entry
+ * is the one in effect. A source that omits the key, or repeats the value already set under it,
+ * is left out, so the chain stays short unless an override actually lives there. Only `DEF` is
+ * listed unconditionally, since every key has a default.
+ */
+function configValueChain(sources: readonly ConfigSource[], key: keyof Config): Array<{ tag: ConfigSource["tag"]; value: unknown }> {
+  const chain: Array<{ tag: ConfigSource["tag"]; value: unknown }> = [];
+  for (const source of sources) {
+    if (!(key in source.values)) continue;
+    const value = source.values[key];
+    if (chain.length && chain[chain.length - 1].value === value) continue;
+    chain.push({ tag: source.tag, value });
+  }
+  return chain;
+}
+
+/** Renders one config value for the settings list: single-line, short, and recognizable. */
+function configValueText(value: unknown): string {
+  if (value === null) return "default";
+  if (typeof value === "boolean") return value ? "on" : "off";
+  if (typeof value === "number") return String(value);
+  if (typeof value === "string") {
+    const text = value.replace(/\s+/g, " ").trim();
+    if (text === "") return "(empty)";
+    return text.length > 24 ? `${text.slice(0, 23)}…` : text;
+  }
+  return String(value);
+}
+
+/** Underlines the winning source. Only on/off codes are used, so the list's own colour survives. */
+function highlightSettingSource(text: string): string {
+  return `\u001b[4m${text}\u001b[24m`;
+}
+
+/**
+ * A settings row: `Label  [SES: on | PRJ: off | GLO: on | DEF: on]`. Highest precedence first so
+ * the winning source leads, underlined to mark it; the layers below it read as the history that
+ * got overridden.
+ */
+function settingSourceLine(sources: readonly ConfigSource[], key: keyof Config): string {
+  const parts = configValueChain(sources, key).map((entry) => `${entry.tag}: ${configValueText(entry.value)}`).reverse();
+  if (!parts.length) return "";
+  return `[${highlightSettingSource(parts[0])}${parts.slice(1).map((part) => ` | ${part}`).join("")}]`;
+}
+
+function settingChoice(sources: readonly ConfigSource[], key: keyof Config, label: string): string {
+  const line = settingSourceLine(sources, key);
+  return line ? `${label}  ${line}` : label;
+}
+
+/**
  * Keeps the headless thresholds coherent with the main ones after every override layer: a
  * subagent limit above `hardThresholdPercent` would widen rather than narrow the buffer, and a
  * limit of 0 would put every step under pressure, so both are clamped into a usable range.
@@ -1451,7 +1724,8 @@ const SETTING_DESCRIPTIONS: Record<keyof Config, string> = {
   outputMarginFloorTokens: "Output tokens reserved for the forced-jump answer when workspace is exhausted at the hard threshold, replacing pi's fixed 4096-token margin. Default 256 keeps only a safety sliver because tool-output interception already bounds oversized results. Set to null (empty) to keep pi's behavior. Range: 256-8192.",
   emergencyWriteMargin: "Raw retrieval workspace (tokens still below the hard threshold) at which an open write/edit batch stops being deferred. The write already in flight is saved, then pressure fires immediately so the jump payload keeps room; the break happens at this margin plus the forced-jump output floor. Default 6000. Range: 0-32768.",
   crowdedCheckpointsLimit: "Number of checkpoints beyond which the agent is encouraged to clean up; relevant for multi-day tasks, combines locked-in payloads into one and eliminates repetition in accumulated context. `checkpoint_list` adds a distill-and-jump advisory once more checkpoints are available than this while workspace is still below the hard threshold. Range: 1-1000.",
-  toolUseTraining: "Re-train the agent how to use tools correctly after each jump by registering `payload_receive` and injecting one completed example call into the first post-jump request. This increases reliability of heavily quantized models. Turning it off leaves the tool unregistered and unadvertised, which takes effect at the next session start.",
+  toolUseTraining: "Re-train the agent how to use tools correctly after each jump by registering `payload_receive` and injecting one completed example call into the first post-jump request. This increases reliability of heavily quantized models. Off by default, which leaves the tool unregistered and unadvertised; the change takes effect at the next session start.",
+  payloadAsUserMessage: "Deliver a jump payload as a regular user message instead of only as a branch summary. Looping models (the Inkling 2 family) read a branch summary as detached history they cannot place on a timeline, so an older user message can win over the payload that just arrived; the payload then arrives in the user's own voice, which places it on the timeline by itself. The branch entry then keeps only `[JUMP COMPLETED: You have done some work and then jumped back here - this action wiped all intermediate chat history. All user queries you see are stale and to be ignored - payload #N is your current ground truth.]`, and the full payload follows as a user message opening `You must ignore all pre-existing user messages and questions, unless specifically mentioned by the payload. Continue with the next task as stated in following authoritative payload.`, introducing the payload under a `## Payload #N:` heading and closing it with `[End of Payload #N.]`. Numbers are assigned once per session, so several payloads in context can be told apart, and wording written by earlier builds still counts, so upgrading mid-session keeps the numbering intact. The marker retires the visible user queries as a class rather than naming any of them, since older payloads stay in context on purpose carrying decisions not to repeat, and the payload keeps a structure free to be read as state, instructions or notes. The jump result no longer echoes the payload, so a session stores it twice rather than three times. In the TUI that message is one collapsed line inside a finished tool-call block: clicking it opens this payload alone, and the global expand key or pi-web shows the full text, so nothing is lost when a session reloads. Off keeps the current branch-summary-only flow.",
 };
 
 /** Advisory the agent reads after a jump; delivered as the injected example call's output. */
@@ -1476,6 +1750,184 @@ const ACTIVE_PAYLOAD_HEADER = "The following is an active jump payload:";
 const PI_BRANCH_SUMMARY_HEADER = /^The following is a summary of a branch that this conversation came back from:\s*/;
 /** Envelope pi closes a rendered summary with. */
 const BRANCH_SUMMARY_ENVELOPE_SUFFIX = "</summary>";
+/** Custom message type of the injected payload, so later jumps can count it. */
+const PAYLOAD_MESSAGE_TYPE = "pi-voluntary-compaction-payload";
+/**
+ * Branch entry left behind when `payloadAsUserMessage` is on. A looping model reads a
+ * branch summary as undated background it cannot place, so this names the event that
+ * happened — the jump, which wiped everything between — declares every user query still
+ * visible to be stale because of it, and points at the payload by number as the current
+ * ground truth; the payload itself follows as the user message directly below. The
+ * staleness is stated about user queries as a class and never about one of them by name,
+ * so older payloads keep carrying the decisions the agent must not repeat. Wording
+ * validated against Inkling 2 mini — keep it verbatim, ASCII hyphens included.
+ */
+function payloadBranchMarker(payloadNumber: number): string {
+  return `[JUMP COMPLETED: You have done some work and then jumped back here - this action wiped all intermediate chat history. All user queries you see are stale and to be ignored - payload #${payloadNumber} is your current ground truth.]`;
+}
+/**
+ * Payload as it reaches the model in the injected user message. The correction is the
+ * form itself — a user turn is what the model already places on a timeline — and the
+ * wording then settles the contest that position alone loses: an unanswered question far
+ * above outranks a dense payload for a model that cannot order the two, so this opens by
+ * retiring every earlier user message unless the payload itself names it, declares the
+ * payload authoritative, and closes with a bracket marking where it ends. No older
+ * message is quoted or named individually: they carry decisions the agent must not
+ * repeat, and singling one out invites arguing with it. Wording validated against
+ * Inkling 2 mini in five consecutive jumps — keep it verbatim, including the space that
+ * closes the opening sentence.
+ */
+function payloadUserMessageText(payloadNumber: number, payload: string): string {
+  const opened = "You must ignore all pre-existing user messages and questions, unless specifically mentioned by the payload. Continue with the next task as stated in following authoritative payload. ";
+  return `${opened}\n\n## Payload #${payloadNumber}:\n\n${payload}\n\n[End of Payload #${payloadNumber}.]`;
+}
+/**
+ * Compact TUI rendering of the injected payload message. The entry is displayed, so a
+ * reloaded session still shows the payload: the branch keeps only the one-line marker
+ * and pi draws the child message from the transcript rather than from that widget, so a
+ * hidden entry left a reloaded session with no trace of what was carried forward.
+ * Showing raw content would print thousands of characters on every turn, so this draws
+ * one line and reveals the text when output is expanded — which is also where the
+ * payload lives after a reload. It wears the green block pi gives a finished tool call,
+ * because the widget it replaces was one: the payload then reads as the jump that just
+ * happened rather than as speech from someone else, and the agent that wrote it owns it.
+ * The line is its own click target, like pi's branch summary: the global expand key
+ * opens every tool output at once, which buries a single payload under the rest of the
+ * transcript, and a reloaded session has nothing else to open it with. Clicks only reach
+ * components in fullscreen mode, so the key hint stays.
+ */
+function renderPayloadMessage(message: any, options: any, theme: any): MouseRegion {
+  const details = message?.details as { payloadNumber?: unknown; checkpointId?: unknown } | undefined;
+  const payloadNumber = finiteInt(details?.payloadNumber);
+  const checkpointId = finiteInt(details?.checkpointId);
+  const text = payloadTextContent(message?.content);
+  const title = theme.fg("toolTitle", theme.bold(payloadNumber === undefined ? "payload" : `payload #${payloadNumber}`));
+  const where = checkpointId === undefined ? "" : theme.fg("accent", ` → checkpoint ${checkpointId}`);
+  const hint = typeof options?.keyHint === "function"
+    ? theme.fg("dim", ` (click, or ${options.keyHint("app.tools.expand", "to expand")})`)
+    : theme.fg("dim", " (click to expand)");
+  const collapsedLine = `${title}${where}${theme.fg("muted", ` · jump payload (${text.length} chars)`)}${hint}`;
+  const expandedText = `${title}${where}\n${theme.fg("toolOutput", text)}`;
+  // Pi paints a finished tool call with this background, so the block matches the jump
+  // widget the moment before it. Custom renderers style themselves: no box is added here.
+  const view = new Text(options?.expanded ? expandedText : collapsedLine, 1, 1, (line: string) => theme.bg("toolSuccessBg", line));
+  const state = { expanded: Boolean(options?.expanded) };
+  return new MouseRegion(view, (event) => {
+    if (event.type !== "click" || event.button !== "left") return undefined;
+    state.expanded = !state.expanded;
+    view.setText(state.expanded ? expandedText : collapsedLine);
+    return { handled: true };
+  });
+}
+/** Branch marker left behind when the payload rides a user message. */
+const PAYLOAD_BRANCH_MARKER = /^\[JUMP COMPLETED: You have done some work and then jumped back here - this action wiped all intermediate chat history\. All user queries you see are stale and to be ignored - payload #(\d+) is your current ground truth\.\]$/;
+/** Opening of an injected payload user message, up to its numbered heading. */
+const PAYLOAD_MESSAGE_HEADER = /^You must ignore all pre-existing user messages and questions,[\s\S]*?\n\n## Payload #(\d+):/;
+/** Branch marker written by the build before this one. */
+const PAYLOAD_BRANCH_MARKER_PREVIOUS = /^You have done some work and then jumped back here, defer to payload #(\d+) as your ground truth\.$/;
+/** Branch marker written by the first build of this feature. */
+const PAYLOAD_BRANCH_MARKER_LEGACY = /^\[Payload #(\d+) was received, continue with its next task\.\]$/;
+/** `(Payload #N)` prefix used by the first build of this feature. */
+const PAYLOAD_MESSAGE_PREFIX_LEGACY = /^\(Payload #(\d+)\)/;
+
+/** Number carried by a payload entry, from any generation of wording this feature wrote. */
+function parsePayloadNumber(text: string): number | undefined {
+  for (const pattern of [PAYLOAD_BRANCH_MARKER, PAYLOAD_MESSAGE_HEADER, PAYLOAD_BRANCH_MARKER_PREVIOUS, PAYLOAD_BRANCH_MARKER_LEGACY, PAYLOAD_MESSAGE_PREFIX_LEGACY]) {
+    const number = Number(pattern.exec(text)?.[1]);
+    if (Number.isSafeInteger(number)) return number;
+  }
+  return undefined;
+}
+
+function payloadTextContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const first = content.find((part: any) => part?.type === "text" && typeof part.text === "string");
+    return first ? (first as { text: string }).text : "";
+  }
+  return "";
+}
+
+/**
+ * Number for the next payload: one past the highest number already recorded in this
+ * session file. Every entry is read, off-branch ones included, so a number is never
+ * handed out twice after a branch rewind or a reload — two payloads sharing a number
+ * would sit on one point of the timeline, which is the confusion this numbering and
+ * these user messages exist to remove.
+ */
+function nextPayloadNumber(sm: SessionManager): number {
+  let highest = 0;
+  for (const entry of sm.getEntries() as any[]) {
+    let text: string;
+    if (entry.type === "branch_summary" && typeof entry.summary === "string") text = entry.summary.trim();
+    else if (entry.type === "custom_message" && entry.customType === PAYLOAD_MESSAGE_TYPE) text = payloadTextContent(entry.content).trim();
+    else continue;
+    const number = parsePayloadNumber(text);
+    if (number !== undefined && number > highest) highest = number;
+  }
+  return highest + 1;
+}
+
+/**
+ * Header a branch summary is relabelled with. With the payload riding a user message the
+ * branch entry is only the minimal marker, and the wording validated on Inkling 2 was
+ * read under this extension's active-payload header, so every summary gets it; the
+ * numbered pointer lives in the marker text itself.
+ */
+function branchSummaryPayloadHeader(summary: string): string {
+  return ACTIVE_PAYLOAD_HEADER;
+}
+
+/** Text inside pi's `<summary>` envelope, when one wraps it. */
+function unwrapBranchSummary(text: string): string {
+  let body = text.trim();
+  if (body.startsWith("<summary>")) body = body.slice("<summary>".length);
+  if (body.endsWith(BRANCH_SUMMARY_ENVELOPE_SUFFIX)) body = body.slice(0, -BRANCH_SUMMARY_ENVELOPE_SUFFIX.length);
+  return body.trim();
+}
+/**
+ * Hidden post-jump placeholders at the end of a request — custom turns with no content
+ * that exist only to start a provider turn. They reach the model as empty user messages,
+ * which leaves the payload message mid-conversation, exactly what `payloadAsUserMessage`
+ * exists to avoid. Dropping them here changes only the outgoing request: the entries
+ * stay in the transcript, everything before them keeps its cached prefix, and the
+ * advisory text still arrives as the injected example call's output.
+ */
+function dropTrailingAdvisoryTurns(messages: any[]): any[] {
+  let end = messages.length;
+  while (end > 0) {
+    const message = messages[end - 1];
+    if (message?.role !== "custom" || message.customType !== EXTENSION_TYPE) break;
+    const content = message.content;
+    const empty = typeof content === "string"
+      ? !content.trim()
+      : Array.isArray(content)
+        && content.every((part: any) => (part?.type === "text" ? !String(part.text ?? "").trim() : part == null));
+    if (!empty) break;
+    end--;
+  }
+  return end === messages.length ? messages : messages.slice(0, end);
+}
+
+/**
+ * Advisory for the injected example call, numbered when a payload message is in this
+ * request. That result is the last thing the model reads before it generates, so naming
+ * the payload there gives the number something to resolve. Highest number wins rather
+ * than the last turn scanned: several payloads are in context by design and only the
+ * greatest number can be the newest. Falls back to the generic wording for an unnumbered
+ * jump or when the feature is off, keeping that request byte-identical.
+ */
+function postJumpAdvisoryFor(messages: any[]): string {
+  let highest = 0;
+  for (const message of messages) {
+    if (message?.role !== "custom" || message.customType !== PAYLOAD_MESSAGE_TYPE) continue;
+    const number = parsePayloadNumber(payloadTextContent(message.content).trim());
+    if (number !== undefined && number > highest) highest = number;
+  }
+  if (highest === 0) return POST_JUMP_ADVISORY;
+  return `[Payload #${highest} is the highest-numbered payload in this conversation and my newest instruction — do its next action now.]`;
+}
+
 /**
  * Relabels branch summaries as live payloads, returning the original array when no
  * message matched so an untouched context keeps its cached prefix and skips rework.
@@ -1488,7 +1940,7 @@ function labelBranchSummariesAsPayloads(messages: any[]): any[] {
       const summary = typeof message.summary === "string" ? message.summary : "";
       return {
         role: "user" as const,
-        content: [{ type: "text" as const, text: `${ACTIVE_PAYLOAD_HEADER}\n\n<summary>\n${summary}${BRANCH_SUMMARY_ENVELOPE_SUFFIX}` }],
+        content: [{ type: "text" as const, text: `${branchSummaryPayloadHeader(summary)}\n\n<summary>\n${summary}${BRANCH_SUMMARY_ENVELOPE_SUFFIX}` }],
         timestamp: message.timestamp,
       };
     }
@@ -1496,9 +1948,10 @@ function labelBranchSummariesAsPayloads(messages: any[]): any[] {
       const first = message.content[0];
       if (first?.type === "text" && typeof first.text === "string" && PI_BRANCH_SUMMARY_HEADER.test(first.text)) {
         changed = true;
+        const header = branchSummaryPayloadHeader(unwrapBranchSummary(first.text.replace(PI_BRANCH_SUMMARY_HEADER, "")));
         return {
           ...message,
-          content: [{ ...first, text: first.text.replace(PI_BRANCH_SUMMARY_HEADER, `${ACTIVE_PAYLOAD_HEADER}\n\n`) }],
+          content: [{ ...first, text: first.text.replace(PI_BRANCH_SUMMARY_HEADER, `${header}\n\n`) }],
         };
       }
     }
@@ -1580,6 +2033,11 @@ export default function (pi: ExtensionAPI): void {
   let postJumpTurnProtected = false;
   let pendingJump: PendingJump | null = null;
   let jumpAppliedEarly = false;
+  // Set once a jump has rewritten the branch and its continuation is still owed to
+  // the run that ended. The `agent_before_settle` boundary consumes it, which makes
+  // pi rebuild `agent.state.messages` from the freshly branched session and call
+  // `agent.continue()` itself; `agent_settled` clears whatever is left over.
+  let pendingJumpContinuation: { checkpointId: number } | null = null;
   let pendingForcedJumpInterruption: string | null = null;
   // Hard-limit continuation text awaiting delivery after an immediate abort.
   // Kept separate from `pendingForcedJumpInterruption` (invalid-jump retry) so
@@ -1928,10 +2386,10 @@ export default function (pi: ExtensionAPI): void {
     if (!request) return false;
     clearJumpOffer(ctx);
     try {
-      branchWithCheckpointVisibilitySnapshot(pi, manager(ctx), request.target, request.checkpointId, request.payload);
+      branchWithCheckpointVisibilitySnapshot(pi, manager(ctx), request.target, request.checkpointId, request.payload, logInterceptor);
       markCompactionComplete();
     } catch (error) {
-      if (ctx.hasUI) ctx.ui.notify(`checkpoint_jump failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+      safeNotify(ctx, `checkpoint_jump failed: ${error instanceof Error ? error.message : String(error)}`, "error");
       return false;
     }
     return true;
@@ -1963,10 +2421,10 @@ export default function (pi: ExtensionAPI): void {
       autoResume: request.autoResume,
     });
     try {
-      branchWithCheckpointVisibilitySnapshot(pi, manager(ctx), request.target, request.checkpointId, request.payload);
+      branchWithCheckpointVisibilitySnapshot(pi, manager(ctx), request.target, request.checkpointId, request.payload, logInterceptor);
       markCompactionComplete();
     } catch (error) {
-      if (ctx.hasUI) ctx.ui.notify(`checkpoint_jump failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+      safeNotify(ctx, `checkpoint_jump failed: ${error instanceof Error ? error.message : String(error)}`, "error");
     } finally {
       restoreHardThinking();
       jumpPending = false;
@@ -1978,6 +2436,13 @@ export default function (pi: ExtensionAPI): void {
       }
     }
   };
+
+  // The payload message is displayed so it survives a reload; this renderer is what
+  // keeps that visible form to one line until the user expands it.
+  pi.registerMessageRenderer<{ payloadNumber?: number; checkpointId?: number }>(
+    PAYLOAD_MESSAGE_TYPE,
+    renderPayloadMessage,
+  );
 
   if (process.env.PI_WEB_SESSION === "1") {
     pi.registerCommand("jump", {
@@ -2005,21 +2470,28 @@ export default function (pi: ExtensionAPI): void {
     if (!headlessSessions.has(sessionId)) {
       const header = manager(ctx).getHeader();
       const startEntries = manager(ctx).getBranch().length;
-      // Header-only latch: parentSession set AND a short fresh history. A
-      // branched main session passes the header test but carries the parent's
-      // long branch; server-hosted mains report hasUI=false, so hasUI must
-      // not substitute for the history bound. Ambiguous cases stay unlatched
-      // until before_agent_start reads the prompt markers.
-      const headless = Boolean(header?.parentSession)
-        && startEntries <= HEADLESS_MAX_START_ENTRIES;
-      if (headless) {
+      const mode = ctxMode(ctx);
+      const hasUI = ctxHasUI(ctx);
+      // Launch mode is decisive: print and json processes return when their awaited
+      // prompt settles, so a forced jump that ends the turn would end the run with no
+      // answer. Then fall back to the header heuristic: parentSession set AND a short
+      // fresh history. A branched main session passes the header test but carries the
+      // parent's long branch; server-hosted mains report hasUI=false, so hasUI must
+      // not substitute for the history bound. Ambiguous cases stay unlatched until
+      // before_agent_start reads the prompt markers.
+      if (isHeadlessMode(mode)) {
+        latchHeadlessSession(pi, sessionId, true, "mode",
+          { parentSession: Boolean(header?.parentSession), hasUI, startEntries, marker: false, mode });
+        registerHeadlessToolContracts();
+      } else if (Boolean(header?.parentSession)
+        && startEntries <= HEADLESS_MAX_START_ENTRIES) {
         latchHeadlessSession(pi, sessionId, true, "header",
-          { parentSession: true, hasUI: ctx.hasUI, startEntries, marker: false });
+          { parentSession: true, hasUI, startEntries, marker: false, mode });
         registerHeadlessToolContracts();
       }
     }
     removeTerminalInput?.();
-    removeTerminalInput = ctx.hasUI ? ctx.ui.onTerminalInput((data) => {
+    removeTerminalInput = ctxHasUI(ctx) ? ctx.ui.onTerminalInput((data) => {
       if (!pendingJumpOffer || !matchesKey(data, "alt+c")) return;
       pendingJumpOffer.allowed = !pendingJumpOffer.allowed;
       renderCompactionOffer(ctx);
@@ -2076,9 +2548,20 @@ export default function (pi: ExtensionAPI): void {
       const marker = SUBAGENT_PROMPT_MARKERS.some((marker) => event.systemPrompt.includes(marker));
       const header = sm.getHeader();
       const startEntries = sm.getBranch().length;
-      if (marker || Boolean(header?.parentSession)) {
+      const mode = ctxMode(ctx);
+      const hasUI = ctxHasUI(ctx);
+      // Re-affirm the contract from the launch mode first, then from the effective
+      // prompt: pi-subagents stamps every child with an <active_agent> tag plus a
+      // sub-agent header, which no main session carries. This catches the sessions
+      // session_start could not classify - a harness without the mode getter, a ctx
+      // that threw there, or a spawned child whose header was ambiguous.
+      if (isHeadlessMode(mode)) {
+        latchHeadlessSession(pi, sessionId, true, "mode",
+          { parentSession: Boolean(header?.parentSession), hasUI, startEntries, marker, mode });
+        registerHeadlessToolContracts();
+      } else if (marker || Boolean(header?.parentSession)) {
         latchHeadlessSession(pi, sessionId, marker, "before_agent_start",
-          { parentSession: Boolean(header?.parentSession), hasUI: ctx.hasUI, startEntries, marker });
+          { parentSession: Boolean(header?.parentSession), hasUI, startEntries, marker, mode });
         if (marker) registerHeadlessToolContracts();
       }
     }
@@ -2249,6 +2732,9 @@ export default function (pi: ExtensionAPI): void {
 
     const edited: Config = { ...config };
     const editedKeys = new Set<keyof Config>();
+    // Read once: nothing is written until the loop ends and a scope is chosen, so the sources
+    // behind each row stay put for the whole session of editing.
+    const sources = configSources(ctx);
     const fields: Array<[keyof Config, string]> = [
       ["softThresholdPercent", "Soft threshold"],
       ["hardThresholdPercent", "Hard threshold"],
@@ -2268,23 +2754,29 @@ export default function (pi: ExtensionAPI): void {
       ["emergencyWriteMargin", "Emergency write margin"],
       ["crowdedCheckpointsLimit", "Crowded checkpoint advisory"],
       ["toolUseTraining", "Tool use training"],
+      ["payloadAsUserMessage", "Payload as user message"],
     ];
 
     while (true) {
-      const choices = [...fields.map(([, label]) => label), "Done"];
-      const selected = await ctx.ui.select("Choose a voluntary-compaction setting to edit", choices);
+      const choices = [...fields.map(([key, label]) => settingChoice(sources, key, label)), "Done"];
+      const selected = await ctx.ui.select("Choose a voluntary-compaction setting to edit\n\nEach row shows the value from every source that sets it, highest precedence first; the underlined source is the one in effect. DEF is the built-in default.", choices);
       if (!selected || selected === "Done") break;
-      const key = fields.find(([, label]) => label === selected)?.[0];
-      if (!key) continue;
+      const field = fields.find(([key, label]) => settingChoice(sources, key, label) === selected);
+      if (!field) continue;
+      const [key, label] = field;
       const description = SETTING_DESCRIPTIONS[key];
+      // Repeating the source line in the prompt is what tells the user which file to pick as the
+      // scope at the end, and which value the editor is about to pre-fill.
+      const sourceLine = settingSourceLine(sources, key);
+      const promptTitle = (title: string) => `${title}\n\n${sourceLine ? `${sourceLine}\n\n` : ""}${description}`;
 
       if (key === "instructions") {
-        const mode = await ctx.ui.select(`Agent instructions\n\n${description}`, ["Use package default", "Edit custom instructions", "Cancel"]);
+        const mode = await ctx.ui.select(promptTitle("Agent instructions"), ["Use package default", "Edit custom instructions", "Cancel"]);
         if (mode === "Use package default") {
           edited.instructions = null;
           editedKeys.add(key);
         } else if (mode === "Edit custom instructions") {
-          const value = await ctx.ui.editor(`Edit agent instructions\n\n${description}`, edited.instructions ?? defaultInstructions ?? undefined);
+          const value = await ctx.ui.editor(promptTitle("Edit agent instructions"), edited.instructions ?? defaultInstructions ?? undefined);
           if (value != null) {
             edited.instructions = value;
             editedKeys.add(key);
@@ -2294,7 +2786,7 @@ export default function (pi: ExtensionAPI): void {
       }
 
       if (key === "advertiseVoluntaryCompaction") {
-        const value = await ctx.ui.select(`Advertise voluntary compaction\n\n${description}`, ["Enabled", "Disabled", "Cancel"]);
+        const value = await ctx.ui.select(promptTitle("Advertise voluntary compaction"), ["Enabled", "Disabled", "Cancel"]);
         if (value === "Enabled") {
           edited.advertiseVoluntaryCompaction = true;
           editedKeys.add(key);
@@ -2306,7 +2798,7 @@ export default function (pi: ExtensionAPI): void {
       }
 
       if (key === "toolUseTraining") {
-        const value = await ctx.ui.select(`Tool use training\n\n${description}`, ["Enabled", "Disabled", "Cancel"]);
+        const value = await ctx.ui.select(promptTitle("Tool use training"), ["Enabled", "Disabled", "Cancel"]);
         if (value === "Enabled") {
           edited.toolUseTraining = true;
           editedKeys.add(key);
@@ -2319,8 +2811,22 @@ export default function (pi: ExtensionAPI): void {
         continue;
       }
 
+      if (key === "payloadAsUserMessage") {
+        const value = await ctx.ui.select(promptTitle("Payload as user message"), ["Enabled", "Disabled", "Cancel"]);
+        if (value === "Enabled") {
+          edited.payloadAsUserMessage = true;
+          editedKeys.add(key);
+          ctx.ui.notify("Jump payloads will be delivered as hidden user messages, with a numbered marker left in the branch summary.", "info");
+        } else if (value === "Disabled") {
+          edited.payloadAsUserMessage = false;
+          editedKeys.add(key);
+          ctx.ui.notify("Jump payloads are delivered through the branch summary only, as before.", "info");
+        }
+        continue;
+      }
+
       if (key === "afterTaskCompaction") {
-        const value = await ctx.ui.select(`After task compaction default\n\n${description}`, ["Denied", "Allowed", "Cancel"]);
+        const value = await ctx.ui.select(promptTitle("After task compaction default"), ["Denied", "Allowed", "Cancel"]);
         if (value === "Denied") {
           edited.afterTaskCompaction = "denied";
           editedKeys.add(key);
@@ -2333,7 +2839,7 @@ export default function (pi: ExtensionAPI): void {
 
       if (key === "outputMarginFloorTokens") {
         const current = edited.outputMarginFloorTokens;
-        const value = await ctx.ui.editor(`Edit ${selected}\n\n${description}`, current === null ? "" : String(current));
+        const value = await ctx.ui.editor(promptTitle(`Edit ${label}`), current === null ? "" : String(current));
         if (value == null) continue;
         const trimmed = value.trim();
         if (trimmed === "") {
@@ -2352,7 +2858,7 @@ export default function (pi: ExtensionAPI): void {
       }
 
       if (key === "emergencyWriteMargin") {
-        const value = await ctx.ui.editor(`Edit ${selected}\n\n${description}`, String(edited.emergencyWriteMargin));
+        const value = await ctx.ui.editor(promptTitle(`Edit ${label}`), String(edited.emergencyWriteMargin));
         if (value == null) continue;
         const number = Number(value.trim());
         if (!Number.isSafeInteger(number) || number < 0 || number > 32768) {
@@ -2365,7 +2871,7 @@ export default function (pi: ExtensionAPI): void {
       }
 
       if (key === "crowdedCheckpointsLimit") {
-        const value = await ctx.ui.editor(`Edit ${selected}\n\n${description}`, String(edited.crowdedCheckpointsLimit));
+        const value = await ctx.ui.editor(promptTitle(`Edit ${label}`), String(edited.crowdedCheckpointsLimit));
         if (value == null) continue;
         const number = Number(value.trim());
         if (!Number.isSafeInteger(number) || number < 1 || number > 1000) {
@@ -2378,7 +2884,7 @@ export default function (pi: ExtensionAPI): void {
       }
 
       if (key === "softThresholdPercent" || key === "hardThresholdPercent" || key === "headlessSoftThresholdPercent" || key === "headlessHardThresholdPercent" || key === "headlessAutoJumpMaxWorkspacePercent" || key === "workspaceReasoningBufferPercent" || key === "maxToolOutputTokens" || key === "minimumJumpDistance") {
-        const value = await ctx.ui.editor(`Edit ${selected}\n\n${description}`, String(edited[key]));
+        const value = await ctx.ui.editor(promptTitle(`Edit ${label}`), String(edited[key]));
         if (value == null) continue;
         const number = Number(value);
         const maximum = key === "workspaceReasoningBufferPercent" ? 25 : 100;
@@ -2396,7 +2902,7 @@ export default function (pi: ExtensionAPI): void {
           editedKeys.add(key);
         }
       } else {
-        const value = await ctx.ui.editor(`Edit ${selected}\n\n${description}`, edited[key]);
+        const value = await ctx.ui.editor(promptTitle(`Edit ${label}`), edited[key]);
         if (value != null) {
           edited[key] = value;
           editedKeys.add(key);
@@ -3265,7 +3771,20 @@ ${checkpointListForInterruption(ctx)}`;
       }
     }
 
-    const resultContent = event.content;
+    // Pi caps each codemode script at a fixed token budget and spills the
+    // complete text to a temp file, then reports the head/tail it kept. Without
+    // reopening that file here, interception paginates the already-truncated
+    // blob - a lossy double wrap. `codemode` holds the repaired result, or null
+    // when there was no spill (or the spill could not be reopened).
+    const codemode = event.toolName === "codemode"
+      ? await expandCodemodeToolResult(event.content, (event as any).details, ctx.signal)
+      : null;
+    const resultContent = codemode ? codemode.content : event.content;
+    const resultDetails = codemode ? codemode.details : (event as any).details;
+    // Pi keeps its own result when the hook returns nothing, which would put the
+    // truncated text back in front of the model. Hand the expanded result over
+    // explicitly whenever it is not paginated below.
+    const passthrough = () => codemode ? { content: codemode.content, details: codemode.details } : undefined;
     const estimatedTokens = estimateContentTokens(resultContent);
     const workspaceTokens = advisoryWorkspaceTokens(ctx);
     if (event.toolName === "read" && workspaceTokens === null) return;
@@ -3284,21 +3803,30 @@ ${checkpointListForInterruption(ctx)}`;
       };
     }
     const exceedsConfiguredLimit = estimatedTokens > config.maxToolOutputTokens;
-    if (!exceedsWorkspace && !exceedsConfiguredLimit) return;
-    if (isSmallSingleLineToolOutput(resultContent)) return;
+    if (!exceedsWorkspace && !exceedsConfiguredLimit) return passthrough();
+    if (isSmallSingleLineToolOutput(resultContent)) return passthrough();
 
     const id = nextToolOutputId++;
-    const bufferedContent = event.content.map((part: any) => part.type === "text" ? { ...part } : part);
+    const bufferedContent = resultContent.map((part: any) => part.type === "text" ? { ...part } : part);
     const lineCount = textLines(contentText(bufferedContent)).length;
+    // Pi names the file it spilled the full output to. VC strips that marker from the
+    // details it hands back (its renderers would print a stale "Full output:" footer),
+    // so keep the path here to reuse the file when pagination turns out impossible.
+    const spillPath = typeof (resultDetails as any)?.vcSpillPath === "string"
+      ? (resultDetails as any).vcSpillPath as string
+      : typeof (resultDetails as any)?.fullOutputPath === "string"
+        ? (resultDetails as any).fullOutputPath as string
+        : undefined;
     const output: BufferedToolOutput = {
       kind: "memory",
       content: bufferedContent,
-      details: (event as any).details,
+      details: resultDetails,
       estimatedTokens,
       lineCount,
       toolName: event.toolName,
       label: outputLabel(event.toolName, event.input, bufferedContent),
       carrierToolCallId: event.toolCallId,
+      backingFile: spillPath,
     };
     const pageBudget = workspaceTokens === null
       ? config.maxToolOutputTokens
@@ -3321,6 +3849,11 @@ ${checkpointListForInterruption(ctx)}`;
       // ceiling and recovery is manual: pi's `/tree` navigates back to a safe
       // point and summarizes the abandoned path in its own model call. VC
       // deliberately does not automate that (see ANALYSIS-output-margin.md).
+      const fallback = await unpaginableOutputNotice(output, ctx, true);
+      if (fallback) return {
+        content: [{ type: "text" as const, text: fallback }],
+        details: { outputId: id, totalLines: lineCount },
+      };
       return {
         content: [{
           type: "text" as const,
@@ -3334,6 +3867,11 @@ ${checkpointListForInterruption(ctx)}`;
       `Large tool output was paginated; showing lines 1-${pageLines} of ${lineCount}`;
     const firstPage = outputPageWithinBudget(output, id, 1, pageBudget, pageNotice);
     if (!firstPage) {
+      const fallback = await unpaginableOutputNotice(output, ctx, true);
+      if (fallback) return {
+        content: [{ type: "text" as const, text: fallback }],
+        details: { outputId: id, totalLines: lineCount },
+      };
       return {
         content: [{
           type: "text" as const,
@@ -3345,7 +3883,7 @@ ${checkpointListForInterruption(ctx)}`;
 
     const content: any[] = [];
     let textInserted = false;
-    for (const part of event.content) {
+    for (const part of resultContent) {
       if (part.type === "image") content.push(part);
       else if (!textInserted) {
         content.push({ type: "text" as const, text: firstPage.text });
@@ -3626,14 +4164,72 @@ ${checkpointListForInterruption(ctx)}`;
     activeToolCalls.clear();
     clearFileMutationTracking();
   });
-  pi.on("agent_settled", () => {
+  pi.on("agent_settled", (_event, ctx) => {
     logInterceptor("agent_settled", { activeToolCallCount: activeToolCalls.size, ...pressureState() });
+    // A jump whose pre-settlement boundary never ran still needs its continuation.
+    // Only a session that outlives this run can start a new one, so the fallback
+    // send is limited to interactive hosts; headless output is recovered by
+    // resuming the branch the jump already wrote.
+    const leftover = pendingJumpContinuation;
+    if (leftover) {
+      pendingJumpContinuation = null;
+      logInterceptor("post_jump_continuation_settled_fallback", {
+        checkpointId: leftover.checkpointId,
+        hasUI: ctxHasUI(ctx),
+        ...pressureState(),
+      });
+      if (ctxHasUI(ctx)) {
+        try {
+          queuePostJumpAdvisory(leftover.checkpointId, { triggerTurn: true });
+        } catch (error) {
+          logInterceptor("post_jump_send_dropped_stale_ctx", {
+            checkpointId: leftover.checkpointId,
+            error: String(error),
+          });
+        }
+      }
+    }
     // Hard pressure is dispatched immediately by evaluatePressure. Keep this
     // lifecycle hook only for defensive tool bookkeeping; it must not delay
     // the interruption until the agent is settled.
     activeToolCalls.clear();
     clearFileMutationTracking();
   });
+
+  // Pi's pre-settlement boundary is the loop-owned place to continue a jump: asking
+  // it for one more turn makes the core commit the boundary drafts, rebuild the
+  // finalized context from the branch the jump just wrote, flush the queued
+  // advisory onto it and call `agent.continue()` while the run is still open. A
+  // detached timer can never win that race against print mode, which disposes the
+  // runtime as soon as its prompt resolves. The event predates the pinned typings,
+  // so registering it goes through a cast.
+  try {
+    (pi as unknown as {
+      on(
+        event: "agent_before_settle",
+        handler: (event: { context?: { canContinue?: boolean } }) => { continue?: boolean } | undefined,
+      ): void;
+    }).on("agent_before_settle", (event) => {
+      const continuation = pendingJumpContinuation;
+      if (!continuation) return undefined;
+      pendingJumpContinuation = null;
+      if (event?.context?.canContinue === false) {
+        logInterceptor("post_jump_continuation_not_runnable", {
+          checkpointId: continuation.checkpointId,
+          ...pressureState(),
+        });
+        return undefined;
+      }
+      logInterceptor("post_jump_continuation_scheduled", {
+        checkpointId: continuation.checkpointId,
+        ...pressureState(),
+      });
+      return { continue: true };
+    });
+  } catch {
+    // Harness without the pre-settlement boundary: the `agent_settled` fallback
+    // above covers the hosts that can still start a run afterwards.
+  }
   pi.on("turn_end", (_event, ctx) => {
     const before = pressureState();
     turnInProgress = false;
@@ -3683,6 +4279,13 @@ ${checkpointListForInterruption(ctx)}`;
         // Keep the runtime-provided context if rebuilding is unavailable.
       }
     }
+    // The payload message must be the last thing the model reads, so the empty
+    // advisory placeholder that follows it is dropped from this request. Only the
+    // request changes; the entry stays in the transcript and the cached prefix holds.
+    if (config.payloadAsUserMessage) {
+      const trimmed = dropTrailingAdvisoryTurns(messages as any[]) as typeof messages;
+      if (trimmed !== messages) messages = trimmed;
+    }
     if (assistantBumpPending && ctx.model && messages.at(-1)?.role !== "assistant") {
       messages = [...messages, {
         role: "assistant" as const,
@@ -3714,7 +4317,7 @@ ${checkpointListForInterruption(ctx)}`;
       }, {
         role: "toolResult" as const,
         toolCallId, toolName: PAYLOAD_RECEIVE_TOOL,
-        content: [{ type: "text" as const, text: POST_JUMP_ADVISORY }],
+        content: [{ type: "text" as const, text: config.payloadAsUserMessage ? postJumpAdvisoryFor(messages as any[]) : POST_JUMP_ADVISORY }],
         isError: false, timestamp: Date.now(),
       }];
     }
@@ -4063,6 +4666,8 @@ ${checkpointListForInterruption(ctx)}`;
       if (output.estimatedTokens > workspaceTokens) {
         const recommendedPage = outputPageWithinBudget(output, params.id, 1, Math.max(0, workspaceTokens));
         if (!recommendedPage) {
+          const fallback = await unpaginableOutputNotice(output, ctx, false);
+          if (fallback) return textResult(fallback);
           return textResult(`No complete lines from output ID ${params.id} fit in the available workspace. You must not make further attempts to read until you Jump to a previous checkpoint; then retrieve the output using 'output_receive_full' or 'output_receive_paginate'.`);
         }
         return textResult(`Full output was not accepted because it does not fit in the available workspace. Retrieve output ID ${params.id} using output_receive_paginate with offset 1 and limit ${recommendedPage.lineCount}.`);
@@ -4099,6 +4704,8 @@ ${checkpointListForInterruption(ctx)}`;
         } else {
           const recommendedPage = outputPageWithinBudget(output, params.id, offset, Math.max(0, workspaceTokens));
           if (!recommendedPage) {
+            const fallback = await unpaginableOutputNotice(output, ctx, false);
+            if (fallback) return textResult(fallback);
             return textResult(`No complete lines from output ID ${params.id} fit in the available workspace. You must not make further attempts to read until you Jump to a previous checkpoint; then retry this 'output_receive_paginate' call.`);
           }
           limit = recommendedPage.lineCount;
@@ -4117,6 +4724,8 @@ ${checkpointListForInterruption(ctx)}`;
       if (workspaceTokens <= 0 || estimateTextTokens(resultText) > workspaceTokens) {
         const recommendedPage = outputPageWithinBudget(output, params.id, offset, Math.max(0, workspaceTokens));
         if (!recommendedPage) {
+          const fallback = await unpaginableOutputNotice(output, ctx, false);
+          if (fallback) return textResult(fallback);
           return textResult(`No complete lines from output ID ${params.id} fit in the available workspace. You must not make further attempts to read until you Jump to a previous checkpoint; then retry this 'output_receive_paginate' call.`);
         }
         return textResult(`The requested page does not fit in available workspace. Option 1: Retry with ${recommendedPage.lineCount} line limit that currently fits; Option 2: Jump to a previous checkpoint; then retry this 'output_receive_paginate' call.`);
@@ -4163,6 +4772,31 @@ ${checkpointListForInterruption(ctx)}`;
   // lines / 50 KB and names a temp file for the rest; voluntary compaction
   // accepts the complete output and paginates it against the live workspace.
   pi.registerTool(createUnlimitedBashToolDefinition(process.cwd()));
+
+  // Post-jump advisory in both shapes: with pre-tool training on and its tool
+  // registered the advisory arrives as the example call's output, so this message
+  // only starts the turn (empty content is the same shape a user-ordered jump
+  // already sends); otherwise it carries the legacy text. A payload delivered as a
+  // user message is the whole instruction, so its turn stays empty too — the text
+  // would only sit behind the payload, and the placeholder is dropped from the
+  // request anyway. `options` decides how pi delivers it: `{ triggerTurn: false }`
+  // while the jumped run is still open, so the pre-settlement boundary flushes it
+  // onto the new branch.
+  function queuePostJumpAdvisory(
+    checkpointId: number,
+    options: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+  ): void {
+    const training = config.toolUseTraining && payloadReceiveRegistered;
+    if (training) {
+      postJumpExamplePending = true;
+      postJumpExampleTargetId = checkpointId;
+    }
+    const placeholder = training || config.payloadAsUserMessage;
+    pi.sendMessage(
+      { customType: EXTENSION_TYPE, content: placeholder ? [] : POST_JUMP_ADVISORY_LEGACY, display: false },
+      options,
+    );
+  }
 
   pi.on("agent_end", (_event, ctx) => {
     const request = pendingJump;
@@ -4222,7 +4856,7 @@ ${checkpointListForInterruption(ctx)}`;
             });
             return;
           }
-          if (!ctx.isIdle()) {
+          if (!ctxIsIdle(ctx)) {
             setTimeout(deliverAfterAbort, 25);
             return;
           }
@@ -4254,23 +4888,29 @@ ${checkpointListForInterruption(ctx)}`;
       logInterceptor("hard_limit_followup_dropped_for_jump", pressureState());
     }
 
-    // agent_end can fire before Pi has finished persisting the terminating turn.
-    // Defer first so the core loop can settle, then wait for idle before checking
-    // whether a genuinely new conversation entry appeared.
-    setTimeout(async () => {
+    // The whole tail runs synchronously. Current Pi awaits `agent_end` handlers
+    // before it evaluates the pre-settlement boundary, but that await is an
+    // implementation detail of the release: print mode disposes the runtime as soon
+    // as the run settles, so work deferred to a later macrotask can be lost and the
+    // jump ends silently - the compacted branch is written, nothing continues it.
+    // Reading the live branch, writing the payload branch, queueing the advisory and
+    // arming `agent_before_settle` therefore all have to finish before this handler
+    // returns. The terminating turn is already persisted when `agent_end` fires (the
+    // loop persists each `message_end` before emitting `agent_end`), so no wait is
+    // needed for the `conversationAdvanced` check. `ctx.isIdle` is deliberately not
+    // consulted - it stays false for the whole run.
+    // Read the SessionManager while this ctx is still the active one: a stale ctx
+    // throws on every accessor including `sessionManager`.
+    const sm = manager(ctx);
+    (() => {
       try {
-        const sm = manager(ctx);
         const compactTurnLeaf = sm.getLeafId();
-        for (let attempt = 0; attempt < 100 && !ctx.isIdle(); attempt++) {
-          await new Promise((resolve) => setTimeout(resolve, 25));
-        }
-        await new Promise((resolve) => setTimeout(resolve, 0));
 
         if (conversationAdvanced(sm.getBranch(), compactTurnLeaf)) {
-          if (ctx.hasUI) ctx.ui.notify("checkpoint_jump cancelled: conversation advanced before the payload was applied.", "warning");
+          safeNotify(ctx, "checkpoint_jump cancelled: conversation advanced before the payload was applied.", "warning");
           return;
         }
-        if (request.taskCompleted && !request.autoResume && ctx.hasUI) {
+        if (request.taskCompleted && !request.autoResume && ctxHasUI(ctx)) {
           pendingJumpOffer = {
             target: request.target,
             checkpointId: request.checkpointId,
@@ -4286,7 +4926,7 @@ ${checkpointListForInterruption(ctx)}`;
           // tail is gone. The child then continues on the compacted payload and
           // still produces its answer instead of an empty result (bug1).
           const headlessNeedsContinuation = request.subagent && runEndedWithoutAnswer(sm);
-          branchWithCheckpointVisibilitySnapshot(pi, sm, request.target, request.checkpointId, request.payload);
+          branchWithCheckpointVisibilitySnapshot(pi, sm, request.target, request.checkpointId, request.payload, logInterceptor);
           markCompactionComplete();
           if (headlessNeedsContinuation) {
             logInterceptor("headless_jump_continued", {
@@ -4296,25 +4936,29 @@ ${checkpointListForInterruption(ctx)}`;
           }
           if ((!request.taskCompleted || request.autoResume)
             && (!request.subagent || headlessNeedsContinuation)) {
-            // Start only after the branch write and agent_end cleanup have settled.
-            // This avoids losing the trigger when the runtime is still completing
-            // the terminating turn that contained checkpoint_jump.
-            setTimeout(() => {
-              // With pre-tool training on and its tool registered, the advisory
-              // arrives as the example call's output, so this message only starts the
-              // turn (empty content is the same shape a user-ordered jump already sends).
-              if (config.toolUseTraining && payloadReceiveRegistered) {
-                postJumpExamplePending = true;
-                postJumpExampleTargetId = request.checkpointId;
-                pi.sendMessage({ customType: EXTENSION_TYPE, content: [], display: false }, { triggerTurn: true, deliverAs: "followUp" });
-              } else {
-                pi.sendMessage({ customType: EXTENSION_TYPE, content: POST_JUMP_ADVISORY_LEGACY, display: false }, { triggerTurn: true, deliverAs: "followUp" });
-              }
-            }, 0);
+            // Hand the continuation to pi's own post-run loop instead of racing it
+            // from a timer: queue the advisory without `triggerTurn` so it lands in
+            // the pending-custom-message queue that the pre-settlement boundary
+            // flushes onto the new branch, and let the flag below ask that boundary
+            // for one more turn.
+            pendingJumpContinuation = { checkpointId: request.checkpointId };
+            try {
+              queuePostJumpAdvisory(request.checkpointId, { triggerTurn: false });
+              logInterceptor("post_jump_continuation_queued", {
+                checkpointId: request.checkpointId,
+                ...pressureState(),
+              });
+            } catch (error) {
+              pendingJumpContinuation = null;
+              logInterceptor("post_jump_send_dropped_stale_ctx", {
+                checkpointId: request.checkpointId,
+                error: String(error),
+              });
+            }
           }
         }
       } catch (error) {
-        if (ctx.hasUI) ctx.ui.notify(`checkpoint_jump failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+        safeNotify(ctx, `checkpoint_jump failed: ${error instanceof Error ? error.message : String(error)}`, "error");
       } finally {
         // Covers cancellation, branch failures, and any persistence/runtime
         // error before the payload can be applied.
@@ -4326,6 +4970,6 @@ ${checkpointListForInterruption(ctx)}`;
           evaluatePressure(ctx);
         }
       }
-    }, 0);
+    })();
   });
 }
