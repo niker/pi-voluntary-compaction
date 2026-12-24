@@ -45,9 +45,10 @@ export type Config = {
   /**
    * Output tokens guaranteed to the forced-jump answer once retrieval workspace
    * is exhausted at the hard threshold, replacing pi's fixed 4096-token output
-   * margin. Default 256: tool-output interception already bounds oversized
-   * results, so only a safety sliver is needed for extreme cases. null keeps
-   * pi's behavior. Range: 256-8192.
+   * margin. Default 1024 matches the fixed 1024-token output floor the Strata
+   * engine clamps every completion to, so a smaller reservation would book room
+   * the forced-jump answer cannot use; tool-output interception already bounds
+   * oversized results. null keeps pi's behavior. Range: 128-8192.
    */
   outputMarginFloorTokens: number | null;
   /**
@@ -119,7 +120,7 @@ export const DEFAULT_CONFIG: Config = {
   headlessHardThresholdPercent: 80,
   headlessAutoJumpMaxWorkspacePercent: 20,
   workspaceReasoningBufferPercent: 2.5,
-  maxToolOutputTokens: 8000,
+  maxToolOutputTokens: 4000,
   minimumJumpDistance: 7.5,
   softMessage: [
     "[CHECKPOINT JUMP RECOMMENDED]",
@@ -136,7 +137,7 @@ export const DEFAULT_CONFIG: Config = {
   instructions: null,
   advertiseVoluntaryCompaction: true,
   afterTaskCompaction: "allowed",
-  outputMarginFloorTokens: 256,
+  outputMarginFloorTokens: 1024,
   emergencyWriteMargin: 6000,
   crowdedCheckpointsLimit: 10,
   toolUseTraining: false,

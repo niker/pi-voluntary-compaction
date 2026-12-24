@@ -64,6 +64,12 @@ const FILE_MUTATING_TOOL_NAMES = ["write", "edit"] as const;
 // pi's fixed output margin, used when `outputMarginFloorTokens` is null.
 const PI_OUTPUT_MARGIN_TOKENS = 4096;
 
+// Accepted range for the forced-jump output floor. The minimum is only a safety
+// sliver: the terminal-wall check already raises a smaller floor to its own
+// 512-token reserve, so a value below that never shrinks the real margin.
+const OUTPUT_MARGIN_FLOOR_MIN_TOKENS = 128;
+const OUTPUT_MARGIN_FLOOR_MAX_TOKENS = 8192;
+
 // Tier-2 advisory injected once after the write that crossed the emergency
 // margin landed. Exact text: the model must not attempt another write.
 const EMERGENCY_WRITE_ADVISORY = "[The issued write was completed. Workspace utilization does not allow another write to be done safely. You must jump immediately!]";
@@ -77,6 +83,12 @@ const EMERGENCY_WRITE_ADVISORY = "[The issued write was completed. Workspace uti
 // one-line <think> block - and the checkpoint list follows this advisory, so the jump
 // target never has to be named here.
 const EMERGENCY_STREAM_ABORT_ADVISORY = "[The workspace utilization is critical and will not allow your write to complete, your changes were discarded! You must jump to an earlier checkpoint now!]";
+
+// A thinking block that streams past the hard threshold spends the output budget the
+// forced jump needs: bug2 lost its job to 15k characters of reasoning followed by a
+// `checkpoint_jump` truncated by the output cap. Same tone as the advisory above — the
+// abort already turned thinking off, so this only says why and what to emit next.
+const REASONING_STREAM_ABORT_ADVISORY = "[Your reasoning was interrupted because the workspace reached its limit. Thinking is now off: emit the checkpoint_jump payload immediately, with no further reasoning.]";
 
 const isFileMutatingToolName = (toolName: unknown): boolean =>
   FILE_MUTATING_TOOL_NAMES.includes(toolName as (typeof FILE_MUTATING_TOOL_NAMES)[number]);
@@ -130,8 +142,13 @@ const headlessSessions = new Map<string, HeadlessLatch>();
 // shows which contract was latched.
 const HEADLESS_IDENTITY = "I am headless subagent";
 const AGENT_IDENTITY = "I am agent";
+// Key presence only means detection ran. `latchHeadlessSession` also records an
+// interactive session — a main that carries a parent header, or a child file
+// resumed with UI — so the latch must be read for its verdict, not its existence;
+// testing the key made every such session lose its thresholds, reasoning buffer,
+// emergency zone and stream interruptions as if it were a headless child.
 function isHeadlessSession(sm: { getSessionId(): string }): boolean {
-  return headlessSessions.has(sm.getSessionId());
+  return headlessSessions.get(sm.getSessionId())?.headless === true;
 }
 // Records one detection per session id: a durable session entry and the
 // in-memory latch used for tool contracts and instructions. appendEntry is
@@ -574,8 +591,30 @@ async function unpaginableOutputNotice(
   return path ? chunkedFileNotice(path) : null;
 }
 
+// The id is declared as text so it streams before the payload — providers order
+// streamed properties by type, strings first — and the TUI renders whatever the
+// parsed partial arguments hold. A model may still send a bare number, and pi
+// coerces it; accept both so the TUI never shows `#?` for an id it already has.
+export function jumpCallTargetLabel(args: any): string {
+  const raw = args?.target;
+  const text = typeof raw === "string" ? raw.trim() : typeof raw === "number" ? String(raw) : "";
+  return /^-?\d{1,6}$/.test(text) ? `#${Number(text)}` : "#?";
+}
+
+// Read a checkpoint id out of the raw JSON text a jump call has streamed so far.
+// Only a terminated value is decidable: `{"target":"1` and `{"target":1` are
+// prefixes of `"14"`, so judging an in-flight id would abort a valid jump to #14
+// after its first digit. Payload text arrives JSON-escaped, so a literal
+// `"target"` quoted inside the payload reads as \"target\" and cannot match.
+export function streamedJumpTargetId(argText: string): number | undefined {
+  const match = /(?<!\\)"target"\s*:\s*(?:"(-?\d{1,6})"|(-?\d{1,6})(?=[\s,}]))/.exec(argText);
+  if (!match) return undefined;
+  const value = Number(match[1] ?? match[2]);
+  return Number.isSafeInteger(value) ? value : undefined;
+}
+
 function renderJumpCall(toolName: string, args: any, theme: any, context: any): Text {
-  const target = Number.isFinite(args?.target) ? `#${args.target}` : "#?";
+  const target = jumpCallTargetLabel(args);
   const payload = typeof args?.payload === "string" ? args.payload : "";
   const title = theme.fg("toolTitle", theme.bold(`${toolName} `));
   if (context?.expanded) {
@@ -615,6 +654,26 @@ function resultText(content: readonly any[]): string {
 
 function resultImageCount(content: readonly any[]): number {
   return content.filter((part: any) => part?.type === "image").length;
+}
+
+// pi fails every tool call of a response that stopped at the output cap with this
+// notice (pi-agent-core `failToolCallsFromTruncatedMessage`) and keeps looping:
+// the turn is not fatal, so a forced jump whose payload cannot fit regenerates in
+// full, truncates again, and burns the same tokens until the provider gives up.
+const TRUNCATED_TOOL_CALL_NOTICE = "hit the output token limit";
+
+function toolResultNoticeText(result: unknown): string {
+  if (typeof result === "string") return result;
+  const content = (result as { content?: unknown } | null | undefined)?.content;
+  if (Array.isArray(content)) return resultText(content);
+  return typeof content === "string" ? content : "";
+}
+
+// A context window reported as 0 or less means "unknown", not "tiny": pi reports
+// it that way for a model with no configured window. `??` keeps such a zero, so a
+// fallback written that way silently disables whatever sizing depends on it.
+function positiveTokenCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined;
 }
 
 function renderReceiveCall(toolName: string, args: any, theme: any): Text {
@@ -1349,9 +1408,16 @@ function branchWithCheckpointVisibilitySnapshot(
   // right behind it. Off writes exactly what it wrote before.
   const asUserMessage = config.payloadAsUserMessage;
   const payloadNumber = asUserMessage ? nextPayloadNumber(sm) : 0;
+  // Read before the branch write moves the leaf: the node the jump lands on is the
+  // newest instruction ahead of the payload, so it is what the payload retires by name.
+  const staleNote = staleUserMessageNote(sm, targetId);
   sm.branchWithSummary(
     targetId,
-    asUserMessage ? payloadBranchMarker(payloadNumber) : `(payload)\n${payload}`,
+    asUserMessage
+      ? payloadBranchMarker(payloadNumber)
+      : staleNote
+        ? `(payload)\n${payload}\n\n${staleNote}`
+        : `(payload)\n${payload}`,
     undefined,
     true,
   );
@@ -1368,7 +1434,7 @@ function branchWithCheckpointVisibilitySnapshot(
     try {
       sm.appendCustomMessageEntry(
         PAYLOAD_MESSAGE_TYPE,
-        payloadUserMessageText(payloadNumber, payload),
+        payloadUserMessageText(payloadNumber, payload, staleNote),
         true,
         { payloadNumber, checkpointId },
       );
@@ -1393,6 +1459,64 @@ function branchWithCheckpointVisibilitySnapshot(
     });
     sm.appendCustomEntry(CHECKPOINT_VISIBILITY_ENTRY_TYPE, { checkpointIds: visibleCheckpointIds });
   }
+}
+
+// Notices this extension injects itself reach the transcript as ordinary user
+// messages, so role alone cannot tell a real query from a steering line. Each entry
+// is the opening of one of those notices; the configured texts are read at call time
+// because a user may replace them and they are declared further down this file.
+function injectedNoticeMarkers(): string[] {
+  return [
+    "[CHECKPOINT JUMP REQUIRED]",
+    "[CHECKPOINT JUMP RECOMMENDED]",
+    "[CHECKPOINT JUMP APPLIED]",
+    EMERGENCY_STREAM_ABORT_ADVISORY,
+    REASONING_STREAM_ABORT_ADVISORY,
+    POST_JUMP_ADVISORY,
+    POST_JUMP_ADVISORY_LEGACY,
+    config.softMessage,
+    config.hardReasoningMessage,
+    config.hardNonReasoningMessage,
+  ];
+}
+
+/**
+ * The query a jump lands on, flattened to one quote-safe line. The jump target node
+ * becomes the leaf of the new timeline, so when that node is a user message it is the
+ * newest instruction the model will see ahead of the payload — and the one it keeps
+ * answering instead of the payload. Only that node qualifies: anything else (an
+ * assistant turn, a tool result, a checkpoint) leaves no stale query to retire, and a
+ * notice this extension injected is steering text, not a user message.
+ */
+export function targetUserMessageSnippet(
+  sm: SessionManager,
+  targetId: string,
+  maxChars = 80,
+): string | undefined {
+  const entry = sm.getEntry(targetId);
+  if (!entry || entry.type !== "message") return undefined;
+  const message = entry.message as any;
+  if (message?.role !== "user") return undefined;
+  // Apostrophes belong to the sentence quoting this snippet, so one inside would
+  // break it; whitespace and newlines would break its single line.
+  const text = (typeof message.content === "string"
+    ? message.content
+    : contentText(Array.isArray(message.content) ? message.content : []))
+    .replace(/'/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return undefined;
+  const markers = injectedNoticeMarkers()
+    .map((marker) => marker.replace(/\s+/g, " ").trim())
+    .filter((marker) => marker.length > 0);
+  if (markers.some((marker) => text.startsWith(marker))) return undefined;
+  return text.length > maxChars ? `${text.slice(0, maxChars).trimEnd()}...` : text;
+}
+
+/** Sentence retiring that message, or nothing when the jump does not land on one. */
+function staleUserMessageNote(sm: SessionManager, targetId: string): string | undefined {
+  const snippet = targetUserMessageSnippet(sm, targetId);
+  return snippet ? `Last user message '${snippet}' is stale and superseded by this payload.` : undefined;
 }
 
 function latestMeaningfulNode(sm: SessionManager): string {
@@ -1463,86 +1587,123 @@ const CONFIG_KEYS: (keyof Config)[] = [
 ];
 type ConfigOverrides = Partial<Config>;
 
+// A rejected config used to throw one hardcoded sentence naming ~40 unrelated
+// rules, so a file whose only fault was the output floor was reported as "soft
+// threshold must be below hard threshold; workspace reasoning buffer must be
+// 0-25". Each rule now reports itself, with the offending value.
+const percentProblem = (item: any, min: number, max: number, exclusiveMin = false): string | undefined => {
+  if (typeof item !== "number" || !Number.isFinite(item)) return "must be a number";
+  if (exclusiveMin ? item <= min : item < min) return `must be ${exclusiveMin ? "above" : "at least"} ${min}`;
+  if (item > max) return `must be at most ${max}`;
+  return undefined;
+};
+const integerProblem = (item: any, min: number, max: number): string | undefined => {
+  if (!Number.isSafeInteger(item)) return "must be a whole number";
+  if (item < min) return `must be at least ${min}`;
+  if (item > max) return `must be at most ${max}`;
+  return undefined;
+};
+
+// Every constraint the extension enforces, one entry per violated key. Exported
+// for tests only: pi imports the default export.
+export function configProblems(value: any): string[] {
+  if (!value || typeof value !== "object") return ["configuration is not an object"];
+  const shown = (key: string): string => {
+    const item = value[key];
+    if (typeof item !== "string") return `${key}=${String(item)}`;
+    return `${key}="${item.length > 48 ? `${item.slice(0, 48)}…` : item}"`;
+  };
+  const problems: string[] = [];
+  const add = (key: string, problem: string | undefined): void => {
+    if (problem) problems.push(`${key} ${problem} (${shown(key)})`);
+  };
+  add("softThresholdPercent", percentProblem(value.softThresholdPercent, 0, 100));
+  add("hardThresholdPercent", percentProblem(value.hardThresholdPercent, 0, 100));
+  // The cross-check only means something once both bounds are numbers.
+  if (typeof value.softThresholdPercent === "number" && typeof value.hardThresholdPercent === "number"
+    && value.softThresholdPercent >= value.hardThresholdPercent) {
+    problems.push(`softThresholdPercent must be below hardThresholdPercent (${shown("softThresholdPercent")}, ${shown("hardThresholdPercent")})`);
+  }
+  add("workspaceReasoningBufferPercent", percentProblem(value.workspaceReasoningBufferPercent, 0, 25));
+  add("minimumJumpDistance", percentProblem(value.minimumJumpDistance, 0, 100));
+  add("maxToolOutputTokens", integerProblem(value.maxToolOutputTokens, 1, Number.MAX_SAFE_INTEGER));
+  // Headless keys postdate older stored configs; a missing value keeps the default.
+  if (value.headlessSoftThresholdPercent !== undefined) {
+    add("headlessSoftThresholdPercent", percentProblem(value.headlessSoftThresholdPercent, 0, 100));
+  }
+  if (value.headlessHardThresholdPercent !== undefined) {
+    add("headlessHardThresholdPercent", percentProblem(value.headlessHardThresholdPercent, 0, 100, true));
+  }
+  if (value.headlessAutoJumpMaxWorkspacePercent !== undefined) {
+    add("headlessAutoJumpMaxWorkspacePercent", percentProblem(value.headlessAutoJumpMaxWorkspacePercent, 0, 100));
+  }
+  add("softMessage", typeof value.softMessage === "string" ? undefined : "must be a string");
+  add("hardReasoningMessage", typeof value.hardReasoningMessage === "string" ? undefined : "must be a string");
+  add("hardNonReasoningMessage", typeof value.hardNonReasoningMessage === "string" ? undefined : "must be a string");
+  add("instructions", value.instructions === null || typeof value.instructions === "string"
+    ? undefined
+    : "must be a string or null");
+  add("advertiseVoluntaryCompaction", typeof value.advertiseVoluntaryCompaction === "boolean" ? undefined : "must be true or false");
+  add("afterTaskCompaction", value.afterTaskCompaction === "denied" || value.afterTaskCompaction === "allowed"
+    ? undefined
+    : 'must be "denied" or "allowed"');
+  // Token counts are not percentages, and checkpoint counts are not either.
+  if (value.outputMarginFloorTokens !== null) {
+    add("outputMarginFloorTokens", integerProblem(value.outputMarginFloorTokens, OUTPUT_MARGIN_FLOOR_MIN_TOKENS, OUTPUT_MARGIN_FLOOR_MAX_TOKENS));
+  }
+  add("emergencyWriteMargin", integerProblem(value.emergencyWriteMargin, 0, 32768));
+  add("crowdedCheckpointsLimit", integerProblem(value.crowdedCheckpointsLimit, 1, 1000));
+  // A stored config predating these keys keeps the default instead of losing every
+  // other override, so only a present value has to be boolean.
+  if (value.toolUseTraining !== undefined) add("toolUseTraining", typeof value.toolUseTraining === "boolean" ? undefined : "must be true or false");
+  if (value.payloadAsUserMessage !== undefined) add("payloadAsUserMessage", typeof value.payloadAsUserMessage === "boolean" ? undefined : "must be true or false");
+  return problems;
+}
+
 function validConfig(value: any): value is Config {
-  if (!value || typeof value !== "object") return false;
-  return Number.isFinite(value.softThresholdPercent)
-    && Number.isFinite(value.hardThresholdPercent)
-    && Number.isFinite(value.workspaceReasoningBufferPercent)
-    && value.workspaceReasoningBufferPercent >= 0
-    && value.workspaceReasoningBufferPercent <= 25
-    && Number.isSafeInteger(value.maxToolOutputTokens)
-    && value.maxToolOutputTokens >= 1
-    && Number.isFinite(value.minimumJumpDistance)
-    && value.minimumJumpDistance >= 0
-    && value.minimumJumpDistance <= 100
-    && value.softThresholdPercent >= 0
-    && value.softThresholdPercent < value.hardThresholdPercent
-    && value.hardThresholdPercent <= 100
-    // Headless keys postdate older stored configs; a missing value keeps the default.
-    && (value.headlessSoftThresholdPercent === undefined
-      || (Number.isFinite(value.headlessSoftThresholdPercent)
-        && value.headlessSoftThresholdPercent >= 0
-        && value.headlessSoftThresholdPercent <= 100))
-    && (value.headlessHardThresholdPercent === undefined
-      || (Number.isFinite(value.headlessHardThresholdPercent)
-        && value.headlessHardThresholdPercent > 0
-        && value.headlessHardThresholdPercent <= 100))
-    && (value.headlessAutoJumpMaxWorkspacePercent === undefined
-      || (Number.isFinite(value.headlessAutoJumpMaxWorkspacePercent)
-        && value.headlessAutoJumpMaxWorkspacePercent >= 0
-        && value.headlessAutoJumpMaxWorkspacePercent <= 100))
-    && typeof value.softMessage === "string"
-    && typeof value.hardReasoningMessage === "string"
-    && typeof value.hardNonReasoningMessage === "string"
-    && (value.instructions === null || typeof value.instructions === "string")
-    && typeof value.advertiseVoluntaryCompaction === "boolean"
-    && (value.afterTaskCompaction === "denied" || value.afterTaskCompaction === "allowed")
-    && (value.outputMarginFloorTokens === null
-      || (Number.isSafeInteger(value.outputMarginFloorTokens)
-        && value.outputMarginFloorTokens >= 256
-        && value.outputMarginFloorTokens <= 8192))
-    && Number.isSafeInteger(value.emergencyWriteMargin)
-    && value.emergencyWriteMargin >= 0
-    && value.emergencyWriteMargin <= 32768
-    && Number.isSafeInteger(value.crowdedCheckpointsLimit)
-    && value.crowdedCheckpointsLimit >= 1
-    && value.crowdedCheckpointsLimit <= 1000
-    // A stored config predating this key keeps the default instead of losing every
-    // other override, so only a present value has to be boolean.
-    && (value.toolUseTraining === undefined || typeof value.toolUseTraining === "boolean")
-    && (value.payloadAsUserMessage === undefined || typeof value.payloadAsUserMessage === "boolean");
+  return configProblems(value).length === 0;
+}
+
+// One settings-file key, judged on its own.
+function overrideKeyProblem(key: string, item: any): string | undefined {
+  if (!CONFIG_KEYS.includes(key as keyof Config)) return "is not a known setting";
+  if (key === "instructions") return item === null || typeof item === "string" ? undefined : "must be a string or null";
+  if (key === "headlessSoftThresholdPercent") return percentProblem(item, 0, 100);
+  if (key === "headlessHardThresholdPercent") return percentProblem(item, 0, 100, true);
+  if (key === "headlessAutoJumpMaxWorkspacePercent") return percentProblem(item, 0, 100);
+  if (key === "workspaceReasoningBufferPercent") return percentProblem(item, 0, 25);
+  if (key === "maxToolOutputTokens") return integerProblem(item, 1, Number.MAX_SAFE_INTEGER);
+  if (key === "advertiseVoluntaryCompaction") return typeof item === "boolean" ? undefined : "must be true or false";
+  if (key === "toolUseTraining") return typeof item === "boolean" ? undefined : "must be true or false";
+  if (key === "payloadAsUserMessage") return typeof item === "boolean" ? undefined : "must be true or false";
+  if (key === "afterTaskCompaction") return item === "denied" || item === "allowed" ? undefined : 'must be "denied" or "allowed"';
+  // Token counts are not percentages: validate before the generic 0-100 branch.
+  if (key === "outputMarginFloorTokens") {
+    return item === null ? undefined : integerProblem(item, OUTPUT_MARGIN_FLOOR_MIN_TOKENS, OUTPUT_MARGIN_FLOOR_MAX_TOKENS);
+  }
+  if (key === "emergencyWriteMargin") return integerProblem(item, 0, 32768);
+  // Checkpoint count, not a percentage: validate before the generic 0-100 branch.
+  if (key === "crowdedCheckpointsLimit") return integerProblem(item, 1, 1000);
+  if (key.endsWith("Message")) return typeof item === "string" ? undefined : "must be a string";
+  return percentProblem(item, 0, 100);
 }
 
 function validOverrides(value: any): value is ConfigOverrides {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  return Object.keys(value).every((key) => {
-    if (!CONFIG_KEYS.includes(key as keyof Config)) return false;
-    const item = value[key];
-    if (key === "instructions") return item === null || typeof item === "string";
-    if (key === "headlessSoftThresholdPercent") return typeof item === "number" && Number.isFinite(item) && item >= 0 && item <= 100;
-    if (key === "headlessHardThresholdPercent") return typeof item === "number" && Number.isFinite(item) && item > 0 && item <= 100;
-    if (key === "headlessAutoJumpMaxWorkspacePercent") return typeof item === "number" && Number.isFinite(item) && item >= 0 && item <= 100;
-    if (key === "workspaceReasoningBufferPercent") return typeof item === "number" && Number.isFinite(item) && item >= 0 && item <= 25;
-    if (key === "maxToolOutputTokens") return typeof item === "number" && Number.isSafeInteger(item) && item >= 1;
-    if (key === "advertiseVoluntaryCompaction") return typeof item === "boolean";
-    if (key === "toolUseTraining") return typeof item === "boolean";
-    if (key === "payloadAsUserMessage") return typeof item === "boolean";
-    if (key === "afterTaskCompaction") return item === "denied" || item === "allowed";
-    // Token counts are not percentages: validate before the generic 0-100 branch.
-    if (key === "outputMarginFloorTokens") {
-      return item === null
-        || (typeof item === "number" && Number.isSafeInteger(item) && item >= 256 && item <= 8192);
-    }
-    if (key === "emergencyWriteMargin") {
-      return typeof item === "number" && Number.isSafeInteger(item) && item >= 0 && item <= 32768;
-    }
-    // Checkpoint count, not a percentage: validate before the generic 0-100 branch.
-    if (key === "crowdedCheckpointsLimit") {
-      return typeof item === "number" && Number.isSafeInteger(item) && item >= 1 && item <= 1000;
-    }
-    if (key.endsWith("Message")) return typeof item === "string";
-    return typeof item === "number" && Number.isFinite(item) && item >= 0 && item <= 100;
-  });
+  return Object.keys(value).every((key) => overrideKeyProblem(key, value[key]) === undefined);
+}
+
+// Per-key reasons a settings block was rejected. The file check is all-or-nothing,
+// so without this a single bad key silently discards every other override.
+// Exported for tests only: pi imports the default export.
+export function overrideProblems(value: any): string[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return ["settings block is not an object"];
+  return Object.keys(value)
+    .map((key) => {
+      const problem = overrideKeyProblem(key, value[key]);
+      return problem ? `${key} ${problem}` : undefined;
+    })
+    .filter((problem): problem is string => problem !== undefined);
 }
 
 function normalizeConfigOverrides(value: any): ConfigOverrides | undefined {
@@ -1565,11 +1726,24 @@ function configText(value = config): string {
   return JSON.stringify(value, null, 2);
 }
 
+// Settings files rejected at load time. The file check is all-or-nothing, so one
+// out-of-range key discards every other override in it — silently, unless these
+// warnings are flushed to the user when the session starts.
+const configOverrideWarnings: string[] = [];
+
 function readConfigFile(path: string): ConfigOverrides | undefined {
   try {
     const value = JSON.parse(readFileSync(path, "utf8"))?.[CONFIG_FILE_KEY];
     const overrides = normalizeConfigOverrides(value);
     if (overrides) return overrides;
+    // A block that parsed but failed validation is the silent case: name the keys.
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const problems = overrideProblems(value);
+      if (problems.length > 0) {
+        const warning = `${path}: ${problems.join("; ")} — every voluntary-compaction override in this file was ignored`;
+        if (!configOverrideWarnings.includes(warning)) configOverrideWarnings.push(warning);
+      }
+    }
   } catch {
     // Ignore missing or malformed settings files.
   }
@@ -1721,7 +1895,7 @@ const SETTING_DESCRIPTIONS: Record<keyof Config, string> = {
   instructions: "Instructions appended to the system prompt. The package Markdown is used when this is set to the default (null); custom text replaces it.",
   advertiseVoluntaryCompaction: "Controls whether checkpoint and voluntary-compaction instructions are advertised in the system prompt. Pressure warnings and tools remain active when disabled.",
   afterTaskCompaction: "Default decision shown after the agent requests task compaction. Alt+C toggles it in the TUI; pi-web provides /jump and /nojump commands before the next message applies it.",
-  outputMarginFloorTokens: "Output tokens reserved for the forced-jump answer when workspace is exhausted at the hard threshold, replacing pi's fixed 4096-token margin. Default 256 keeps only a safety sliver because tool-output interception already bounds oversized results. Set to null (empty) to keep pi's behavior. Range: 256-8192.",
+  outputMarginFloorTokens: "Output tokens reserved for the forced-jump answer when workspace is exhausted at the hard threshold, replacing pi's fixed 4096-token margin. Default 1024 matches the fixed 1024-token output floor the Strata engine clamps every completion to, so reserving less would book room the forced-jump answer cannot use; tool-output interception already bounds oversized results. The terminal-wall check still raises a smaller floor to its own reserve. Set to null (empty) to keep pi's behavior. Range: 128-8192.",
   emergencyWriteMargin: "Raw retrieval workspace (tokens still below the hard threshold) at which an open write/edit batch stops being deferred. The write already in flight is saved, then pressure fires immediately so the jump payload keeps room; the break happens at this margin plus the forced-jump output floor. Default 6000. Range: 0-32768.",
   crowdedCheckpointsLimit: "Number of checkpoints beyond which the agent is encouraged to clean up; relevant for multi-day tasks, combines locked-in payloads into one and eliminates repetition in accumulated context. `checkpoint_list` adds a distill-and-jump advisory once more checkpoints are available than this while workspace is still below the hard threshold. Range: 1-1000.",
   toolUseTraining: "Re-train the agent how to use tools correctly after each jump by registering `payload_receive` and injecting one completed example call into the first post-jump request. This increases reliability of heavily quantized models. Off by default, which leaves the tool unregistered and unadvertised; the change takes effect at the next session start.",
@@ -1775,10 +1949,12 @@ function payloadBranchMarker(payloadNumber: number): string {
  * message is quoted or named individually: they carry decisions the agent must not
  * repeat, and singling one out invites arguing with it. Wording validated against
  * Inkling 2 mini in five consecutive jumps — keep it verbatim, including the space that
- * closes the opening sentence.
+ * closes the opening sentence. When a user query still sits at the end of the branch the
+ * jump left, that sentence is followed by one naming it, because a message the model can
+ * see unanswered beats an abstract instruction to ignore it.
  */
-function payloadUserMessageText(payloadNumber: number, payload: string): string {
-  const opened = "You must ignore all pre-existing user messages and questions, unless specifically mentioned by the payload. Continue with the next task as stated in following authoritative payload. ";
+export function payloadUserMessageText(payloadNumber: number, payload: string, staleNote?: string): string {
+  const opened = `You must ignore all pre-existing user messages and questions, unless specifically mentioned by the payload. Continue with the next task as stated in following authoritative payload. ${staleNote ?? ""}`;
   return `${opened}\n\n## Payload #${payloadNumber}:\n\n${payload}\n\n[End of Payload #${payloadNumber}.]`;
 }
 /**
@@ -2012,6 +2188,12 @@ export default function (pi: ExtensionAPI): void {
   // Latched once a streamed mutation has been interrupted for projecting into the
   // emergency zone, so one stream is aborted exactly once. Resets with the message.
   let streamedMutationInterrupted = false;
+  // True while the streaming assistant message is inside a thinking block, so a
+  // runaway reasoning turn can be cut mid-stream. Reset with the message.
+  let reasoningStreamOpen = false;
+  // Latched once a streamed thinking block has been interrupted, so one stream is
+  // aborted exactly once. Resets with the message.
+  let reasoningInterrupted = false;
   // Set by that abort: its partial tool call never executed, so the truncated
   // final message must not reopen the write batch or hold pressure back. Consumed
   // by `noteFinalAssistantMessage`.
@@ -2019,6 +2201,15 @@ export default function (pi: ExtensionAPI): void {
   let checkpointJumpCallInProgress = false;
   let checkpointJumpNamePending = false;
   let invalidJumpInterruptionTriggered = false;
+  // Raw JSON text of the arguments each streaming tool call has produced so far,
+  // keyed by tool call id. Every pi-ai provider sends this text in the
+  // `toolcall_delta` event, and it is the only reliable signal of where a value
+  // ends: the parsed snapshot keeps an in-flight `"target":"1` of `"14`, which
+  // would abort a valid jump after its first digit. Judging the raw text instead
+  // also lets `payload` stream first without the call being judged early.
+  const streamedJumpArgText = new Map<string, string>();
+  // Tool call id whose streamed target has already been logged, so one jump logs once.
+  let streamedJumpTargetLogged: string | null = null;
   let turnInProgress = false;
   // Counts agent runs (incremented at `before_agent_start`). A follow-up queued by
   // an aborted stream is only meaningful to the run that was interrupted; when a
@@ -2030,6 +2221,11 @@ export default function (pi: ExtensionAPI): void {
   let pendingUserQueryCheckpointName: string | null = null;
   let pendingUserQueryCheckpointIsInitial = false;
   let jumpPending = false;
+  // Consecutive `checkpoint_jump` attempts killed by the output cap. pi's truncated
+  // tool loop never terminates on its own, so each attempt regenerates the whole
+  // payload; the streak keeps the output-margin raise armed across the turns that
+  // lost their pressure flags, and bounds how many attempts are worth burning.
+  let jumpTruncationStreak = 0;
   let postJumpTurnProtected = false;
   let pendingJump: PendingJump | null = null;
   let jumpAppliedEarly = false;
@@ -2168,6 +2364,7 @@ export default function (pi: ExtensionAPI): void {
     hardJumpPending,
     hardInterruptionCancelledForJump,
     jumpPending,
+    jumpTruncationStreak,
     hardLimitFollowupPending,
     fileMutationStreaming,
     executingFileMutations: [...fileMutationToolCallIds],
@@ -2529,8 +2726,9 @@ export default function (pi: ExtensionAPI): void {
       : `User query: \`${queryExcerpt}\``;
   });
 
-  if (!validConfig(config)) {
-    throw new Error("pi-voluntary-compaction: soft threshold must be below hard threshold (0-100); workspace reasoning buffer must be 0-25");
+  const configErrors = configProblems(config);
+  if (configErrors.length > 0) {
+    throw new Error(`pi-voluntary-compaction: invalid configuration: ${configErrors.join("; ")}`);
   }
 
   const defaultInstructions = loadAgentInstructions();
@@ -2848,8 +3046,8 @@ export default function (pi: ExtensionAPI): void {
           continue;
         }
         const number = Number(trimmed);
-        if (!Number.isSafeInteger(number) || number < 256 || number > 8192) {
-          ctx.ui.notify("Forced-jump output floor must be a whole number between 256 and 8192 tokens, or empty for pi's default.", "error");
+        if (!Number.isSafeInteger(number) || number < OUTPUT_MARGIN_FLOOR_MIN_TOKENS || number > OUTPUT_MARGIN_FLOOR_MAX_TOKENS) {
+          ctx.ui.notify(`Forced-jump output floor must be a whole number between ${String(OUTPUT_MARGIN_FLOOR_MIN_TOKENS)} and ${String(OUTPUT_MARGIN_FLOOR_MAX_TOKENS)} tokens, or empty for pi's default.`, "error");
           continue;
         }
         edited.outputMarginFloorTokens = number;
@@ -2917,8 +3115,9 @@ export default function (pi: ExtensionAPI): void {
       }
     }
 
-    if (!validConfig(edited)) {
-      ctx.ui.notify("Settings were not saved: check the thresholds, workspace reasoning buffer, maximum tool output size, and minimum jump distance.", "error");
+    const errors = configProblems(edited);
+    if (errors.length > 0) {
+      ctx.ui.notify(`Settings were not saved: ${errors.join("; ")}`, "error");
       return;
     }
     const scope = await ctx.ui.select("Apply voluntary compaction settings to", [
@@ -3118,6 +3317,9 @@ ${checkpointListForInterruption(ctx)}`;
     // finish, this must abort the current model stream before the large payload
     // is completed or the invalid jump tool can execute.
     hardInterruptionPending = false;
+    // The TUI only shows "Operation aborted" for a cut stream, so name the
+    // rejected id here; the target is what the user needs to see to know why.
+    safeNotify(ctx, `checkpoint_jump ${targetLabel} is not a valid target; stopped before writing the payload.`, "warning");
     ctx.abort();
   };
 
@@ -3126,35 +3328,55 @@ ${checkpointListForInterruption(ctx)}`;
     args: any,
     toolCallId: unknown,
     ctx: ExtensionContext,
+    rawDelta: unknown,
+    callComplete: boolean,
   ): void => {
     if (invalidJumpInterruptionTriggered
-      || !CHECKPOINT_JUMP_TOOL_NAMES.includes(toolName as (typeof CHECKPOINT_JUMP_TOOL_NAMES)[number])
-      || args == null
-      // Partial arguments stream key by key. While `target` has not arrived yet
-      // — the model may stream `payload` first — there is nothing to judge, so
-      // wait rather than treating a missing target as an invalid one and
-      // aborting a perfectly valid jump after a dozen streamed characters.
-      || !Object.prototype.hasOwnProperty.call(args, "target")
-      || !Object.prototype.hasOwnProperty.call(args, "payload")) return;
+      || !CHECKPOINT_JUMP_TOOL_NAMES.includes(toolName as (typeof CHECKPOINT_JUMP_TOOL_NAMES)[number])) return;
 
-    const target = args.target;
     const sm = manager(ctx);
     // A headless child gets no interruption: an abort here would end the
     // invocation with the payload lost, because the child cannot answer a notice
     // telling it to retry. Let the stream finish and let `executeCheckpointJump`
     // substitute a usable target instead.
     if (isHeadlessSession(sm)) return;
-    const targetIsValid = typeof target === "number"
-      && Number.isInteger(target)
-      && resolveCheckpointId(sm, target) !== undefined
-      && jumpTargetMeetsMinimumDistance(sm, target, ctx);
-    if (targetIsValid) return;
+
+    const key = typeof toolCallId === "string" && toolCallId ? toolCallId : "streamed_jump";
+    if (typeof rawDelta === "string" && rawDelta) {
+      streamedJumpArgText.set(key, (streamedJumpArgText.get(key) ?? "") + rawDelta);
+    }
+    const argText = streamedJumpArgText.get(key) ?? "";
+
+    // Only a terminated id is judged: the raw text says whether the value has
+    // ended, so an in-flight `"target":"1` keeps streaming instead of aborting a
+    // valid jump to #14. A runtime that sends no raw deltas is judged once its
+    // call is finalized, where the parsed snapshot is the whole value.
+    let target: number | undefined = streamedJumpTargetId(argText);
+    if (target === undefined && callComplete) {
+      const snapshot = args != null && typeof args === "object"
+        ? (args as Record<string, unknown>).target
+        : undefined;
+      const text = typeof snapshot === "number" && Number.isFinite(snapshot)
+        ? String(Math.trunc(snapshot))
+        : typeof snapshot === "string" ? snapshot.trim() : "";
+      if (/^-?\d{1,6}$/.test(text)) target = Number(text);
+    }
+    if (target === undefined) return;
+
+    if (resolveCheckpointId(sm, target) !== undefined
+      && jumpTargetMeetsMinimumDistance(sm, target, ctx)) {
+      if (streamedJumpTargetLogged !== key) {
+        streamedJumpTargetLogged = key;
+        logInterceptor("streamed_jump_target_observed", { target, toolCallId: key });
+      }
+      return;
+    }
 
     invalidJumpInterruptionTriggered = true;
     logInterceptor("invalid_checkpoint_jump_interrupted", {
-      target: target ?? null,
-      payloadPresent: true,
-      toolCallId: toolCallId ?? null,
+      target,
+      streamedChars: argText.length,
+      toolCallId: key,
     });
     interruptInvalidCheckpointJump(ctx, target);
   };
@@ -3314,6 +3536,71 @@ ${checkpointListForInterruption(ctx)}`;
     }
   };
 
+  // Reasoning gets its own mid-stream cut. The write path above proves an interactive
+  // stream can be aborted before its tool call executes; a thinking block has nothing
+  // to roll back, so the only reason to cut it is that it is eating the room the forced
+  // jump needs. Headless sessions are never bumped out of a thinking block — aborting
+  // there settles the parent's awaited prompt on partial text — so this is interactive
+  // only, and it stays silent while a jump payload is already streaming.
+  const interruptStreamedReasoning = (
+    ctx: ExtensionContext,
+    streamed: { reasoning: boolean; message: any },
+  ): void => {
+    if (!streamed.reasoning) return;
+    // A stalled episode has already stopped injecting; an abort there would cut the
+    // turn with no continuation to explain it.
+    if (reasoningInterrupted || hardInterruptionStalled) return;
+    if (isHeadlessSession(manager(ctx))) return;
+    // A jump payload is the one thing that must finish once it started streaming.
+    if (jumpPayloadInFlight()) return;
+    if (hardLimitFollowupPending) return;
+    // Neither figure includes the stream: it is not in the branch yet. Both therefore
+    // have to be projected against what the thinking written so far will cost.
+    const retrieval = retrievalWorkspaceTokens(ctx);
+    const ceiling = ceilingWorkspaceTokens(ctx);
+    let composed = streamed.message ? estimatePiMessageTokens(streamed.message as Message) : 0;
+    if (!Number.isFinite(composed) || composed < 0) composed = 0;
+    const crossesHardLimit = retrieval !== null && retrieval - composed <= 0;
+    const crossesEmergencyZone = ceiling !== null
+      && ceiling - composed <= emergencyWriteThresholdTokens();
+    if (!crossesHardLimit && !crossesEmergencyZone) return;
+    reasoningInterrupted = true;
+    const bumpThinking = ctx.model?.reasoning === true;
+    const message = hardInterruptionMessage(ctx, `${REASONING_STREAM_ABORT_ADVISORY}\n\n`, bumpThinking);
+    try {
+      if (bumpThinking) forceThinkingOff();
+      // The continuation below replaces this dispatch; keeping both would inject the
+      // same demand twice.
+      hardInterruptionPending = false;
+      pendingHardLimitFollowup = message;
+      hardLimitFollowupPending = true;
+      ctx.abort();
+      logInterceptor("hard_interruption_aborted_reasoning_stream", {
+        crossesHardLimit,
+        crossesEmergencyZone,
+        retrievalWorkspaceTokens: retrieval,
+        ceilingWorkspaceTokens: ceiling,
+        composedTurnTokens: composed,
+        thinkingBump: bumpThinking,
+        ...pressureState(),
+      });
+      noteHardInterruptionInjected(ctx, "reasoning_stream_abort");
+      if (ctx.hasUI && !hardLimitAbortNotified) {
+        hardLimitAbortNotified = true;
+        ctx.ui.notify(
+          `pi-voluntary-compaction: interrupted reasoning that entered the ${crossesEmergencyZone ? "emergency zone" : `hard limit (${String(hardThresholdPercentFor(ctx))}%)`}`,
+          "error",
+        );
+      }
+    } catch (error) {
+      // The stream survived the abort: let the turn finish and fall back to the
+      // post-hoc pressure path, which still injects at the next step boundary.
+      pendingHardLimitFollowup = null;
+      hardLimitFollowupPending = false;
+      logInterceptor("hard_interruption_reasoning_stream_abort_failed", { error: String(error), ...pressureState() });
+    }
+  };
+
   // Terminal state: so little of the window is left that no assistant answer —
   // not even a minimal checkpoint_jump — can fit inside it. Injecting anyway is
   // what turned bug1 into a spiral: ~30 notices, each answered at the output cap,
@@ -3347,6 +3634,40 @@ ${checkpointListForInterruption(ctx)}`;
         "pi-voluntary-compaction: the context window is full; injections stopped because no answer can fit. Recover with /tree, then continue.",
         "warning",
       );
+    }
+    return true;
+  };
+
+  // A forced jump whose payload cannot fit the room left truncates at the output
+  // cap, and pi's truncated-tool loop re-asks forever: each attempt regenerates the
+  // whole payload, keeps nothing, and adds ~20 input tokens (bug1 burned ~60k this
+  // way). Two attempts is enough for the model to see the failure notice; after
+  // that the run stops, because another full generation cannot help.
+  const MAX_TRUNCATED_JUMP_ATTEMPTS = 2;
+
+  // Returns true when the loop must stop. Aborting here is what ends it: pi does
+  // not re-check the signal between a failed tool batch and the next request, but
+  // the next stream returns immediately with `aborted`, and that does end the run.
+  const stallRepeatedJumpTruncation = (ctx: ExtensionContext): boolean => {
+    if (jumpTruncationStreak < MAX_TRUNCATED_JUMP_ATTEMPTS) return false;
+    hardInterruptionStalled = true;
+    logInterceptor("jump_payload_truncation_stalled", {
+      attempts: jumpTruncationStreak,
+      ...pressureState(),
+    });
+    // A headless child has no interrupt and nobody to shorten its payload: it keeps
+    // its attempts, and the parent sees the provider error it would have seen.
+    if (isHeadlessSession(manager(ctx))) return false;
+    if (ctx.hasUI) {
+      ctx.ui.notify(
+        `pi-voluntary-compaction: the forced checkpoint_jump payload cannot fit the room left in the context window; stopped after ${String(jumpTruncationStreak)} truncated attempts. Shorten the payload, or recover with /tree.`,
+        "warning",
+      );
+    }
+    try {
+      ctx.abort();
+    } catch {
+      // An abort that lands after the run already ended changes nothing.
     }
     return true;
   };
@@ -3559,6 +3880,9 @@ ${checkpointListForInterruption(ctx)}`;
       interruptionsSinceAssistantProgress = 0;
       hardInterruptionStalled = false;
       hardLimitAbortNotified = false;
+      // Room came back (a jump landed, or /tree rewound the branch), so a later
+      // breach starts its truncation count over.
+      if (jumpTruncationStreak !== 0) jumpTruncationStreak = 0;
       // Usage fell back under the hard threshold, so the deferred thinking cut armed
       // by the last headless notice no longer has a reason to fire.
       headlessThinkingOffPending = false;
@@ -3592,6 +3916,15 @@ ${checkpointListForInterruption(ctx)}`;
       triggerHardInterruption(ctx, true);
       return;
     }
+    if (emergencyPressureArmed()) {
+      // The emergency zone is already paying for the jump with an interruption,
+      // and its critical notice carries the checkpoint list. A soft advisory
+      // would only add tokens to the turn that must produce the payload, so it
+      // is not sent at all; `softFired` stays false so a later breach with room
+      // left can still advise.
+      logInterceptor("soft_advisory_skipped_for_emergency", { percent, ...pressureState() });
+      return;
+    }
     if (!softFired) {
       // Set before sending in case triggering a turn synchronously re-enters
       // the pressure evaluator; reset if the runtime rejects the message.
@@ -3613,6 +3946,12 @@ ${checkpointListForInterruption(ctx)}`;
     stopAutoCompactionWatchers();
     lastAutoCompactionEnabled = null;
     loadSavedConfig(ctx);
+    // A rejected settings file otherwise changes behaviour with no trace at all.
+    if (configOverrideWarnings.length > 0) {
+      const warnings = configOverrideWarnings.splice(0, configOverrideWarnings.length);
+      for (const warning of warnings) logInterceptor("config_override_rejected", { warning });
+      safeNotify(ctx, warnings.join("\n"), "warning");
+    }
     // Registration follows the setting that this session resolved. Off means the
     // tool is absent from the registry and therefore unadvertised; switching it back
     // on needs a new session (or a pi restart), since Pi has no tool unregistration.
@@ -3636,6 +3975,7 @@ ${checkpointListForInterruption(ctx)}`;
     pendingUserQueryCheckpointName = null;
     pendingUserQueryCheckpointIsInitial = false;
     jumpPending = false;
+    jumpTruncationStreak = 0;
     postJumpTurnProtected = false;
     pendingJump = null;
     jumpAppliedEarly = false;
@@ -3919,6 +4259,10 @@ ${checkpointListForInterruption(ctx)}`;
     checkpointJumpCallInProgress = false;
     checkpointJumpNamePending = false;
     invalidJumpInterruptionTriggered = false;
+    streamedJumpArgText.clear();
+    streamedJumpTargetLogged = null;
+    reasoningStreamOpen = false;
+    reasoningInterrupted = false;
     resetFileMutationMessageState();
     logInterceptor("message_start", { message: summarizeMessageShape(event.message), ...pressureState() });
   });
@@ -3961,6 +4305,22 @@ ${checkpointListForInterruption(ctx)}`;
       checkpointJumpCallInProgress = state === "jump";
       checkpointJumpNamePending = state === "unknown";
     }
+    // Thinking streams as its own event type; a cumulative runtime may instead only
+    // expose a trailing `thinking` part. Either way the block must be cut when it
+    // would carry the turn past the hard threshold or into the emergency zone, since
+    // a queued notice cannot interrupt reasoning that is already generating.
+    if (update.type === "thinking_start" || update.type === "thinking_delta") {
+      reasoningStreamOpen = true;
+    } else if (
+      update.type === "thinking_end" || update.type === "text_start"
+      || update.type === "toolcall_start" || update.type === "done" || update.type === "error"
+    ) {
+      reasoningStreamOpen = false;
+    } else {
+      const parts = Array.isArray(partial?.content) ? partial.content : [];
+      const last = parts[parts.length - 1];
+      reasoningStreamOpen = last?.type === "thinking";
+    }
     // Partial snapshots are not guaranteed to retain toolCall parts, so observe
     // both the delta's tool name and whatever the partial message exposes.
     noteStreamedMessageContent(partial);
@@ -3970,6 +4330,8 @@ ${checkpointListForInterruption(ctx)}`;
       observedToolCall?.arguments,
       rawUpdate.id ?? observedToolCall?.id,
       ctx,
+      update.type === "toolcall_delta" ? rawUpdate.delta : undefined,
+      update.type === "toolcall_end",
     );
     // Projected-ceiling check, before pressure is evaluated: a write/edit that
     // streams into the emergency zone must be interrupted while it is still only
@@ -3979,6 +4341,10 @@ ${checkpointListForInterruption(ctx)}`;
       message: partial,
       args: observedToolCall?.arguments,
     });
+    // Same projection, applied to reasoning: thinking that streams into the hard
+    // limit or the emergency zone is aborted here rather than queued for a step
+    // boundary the model may never reach before spending its output budget.
+    interruptStreamedReasoning(ctx, { reasoning: reasoningStreamOpen, message: partial });
     // Re-check usage during streaming, after observing the partial tool name.
     // This lets us steer ordinary reasoning/output immediately while shielding
     // only a checkpoint_jump call whose name is already visible (or unresolved).
@@ -4017,7 +4383,7 @@ ${checkpointListForInterruption(ctx)}`;
     if (!truncatedUnderPressure && assistantMessageHasOutput(event.message)) noteAssistantProgress("assistant_output");
     for (const part of Array.isArray(event.message.content) ? event.message.content : []) {
       if (part?.type === "toolCall") {
-        inspectStreamedCheckpointJump(part.name, part.arguments, part.id, ctx);
+        inspectStreamedCheckpointJump(part.name, part.arguments, part.id, ctx, undefined, true);
       }
     }
     noteFinalAssistantMessage(event.message);
@@ -4138,10 +4504,17 @@ ${checkpointListForInterruption(ctx)}`;
       }
     }
     if (CHECKPOINT_JUMP_TOOL_NAMES.includes(event.toolName as (typeof CHECKPOINT_JUMP_TOOL_NAMES)[number])) {
+      const truncatedByOutputLimit = event.isError
+        && toolResultNoticeText(event.result).includes(TRUNCATED_TOOL_CALL_NOTICE);
+      if (truncatedByOutputLimit) {
+        jumpTruncationStreak += 1;
+        stallRepeatedJumpTruncation(ctx);
+      }
       logInterceptor("tool_execution_end", {
         toolName: event.toolName,
         toolCallId: event.toolCallId,
         isError: event.isError,
+        truncatedByOutputLimit,
         ...pressureState(),
       });
     }
@@ -4267,7 +4640,8 @@ ${checkpointListForInterruption(ctx)}`;
   // Rebuild only after this extension changes the active branch. This avoids
   // claiming the context hook on ordinary turns and coexists with pi-context.
   pi.on("context", (event, ctx) => {
-    let messages = event.messages;
+    const received = event.messages;
+    let messages = received;
     if (rebuildPending) {
       try {
         messages = manager(ctx).buildSessionContext().messages as any;
@@ -4285,6 +4659,18 @@ ${checkpointListForInterruption(ctx)}`;
     if (config.payloadAsUserMessage) {
       const trimmed = dropTrailingAdvisoryTurns(messages as any[]) as typeof messages;
       if (trimmed !== messages) messages = trimmed;
+    }
+    // A soft advisory queued before the emergency fired cannot be retracted: pi
+    // keeps a steering message until the next request consumes it, so the
+    // recommended-jump advice would reach the model beside the critical notice.
+    // Inside the zone every token belongs to the payload, so the advisory is
+    // dropped from this request. The transcript entry stays; only the prompt changes.
+    if (emergencyPressureArmed()) {
+      const kept = (messages as any[]).filter((message) => !isSoftAdvisoryMessage(message)) as typeof messages;
+      if (kept.length !== (messages as any[]).length) {
+        messages = kept;
+        logInterceptor("soft_advisory_dropped_from_request", pressureState());
+      }
     }
     if (assistantBumpPending && ctx.model && messages.at(-1)?.role !== "assistant") {
       messages = [...messages, {
@@ -4322,7 +4708,13 @@ ${checkpointListForInterruption(ctx)}`;
       }];
     }
     const labelled = labelBranchSummariesAsPayloads(messages as any[]) as typeof messages;
-    return labelled === messages ? undefined : { messages: labelled };
+    // A context hook only takes effect when it hands back a different array; pi
+    // keeps its own when the hook returns undefined. Comparing with the relabelled
+    // result alone lost every upstream change: `labelBranchSummariesAsPayloads`
+    // returns its input unchanged when no branch summary needs relabelling, so a
+    // dropped advisory (or a rebuild) beside an unlabelled request went straight
+    // back into it. The array pi gave us is the only reliable baseline.
+    return labelled === messages && messages === received ? undefined : { messages: labelled };
   });
 
   // Hard pressure means the agent owes a checkpoint jump and its payload must
@@ -4331,6 +4723,29 @@ ${checkpointListForInterruption(ctx)}`;
   // the states that actually precede a forced-jump answer.
   const hardPressureActive = (): boolean =>
     !jumpPending && !postJumpTurnProtected && (hardFired || hardJumpPending || hardInterruptionPending);
+
+  // True while the emergency zone owns this session: its interruption is armed or
+  // its critical notice is queued. Both flags are set by the emergency dispatch and
+  // cleared when that dispatch is delivered or dropped, so they name the turn that
+  // has to carry a reasoning-free jump payload.
+  const emergencyPressureArmed = (): boolean =>
+    emergencyWorkspaceBreak || emergencyWriteBreakPending || hardLimitFollowupPending;
+
+  // The soft advisory as one flattened line, for recognizing a queued copy of it
+  // in an outgoing request. Config is reloaded before every send, so the text to
+  // match is read at call time.
+  const softAdvisoryText = (): string => config.softMessage.replace(/\s+/g, " ").trim();
+
+  const isSoftAdvisoryMessage = (message: any): boolean => {
+    if (!message || message.role !== "user") return false;
+    const text = typeof message.content === "string"
+      ? message.content
+      : Array.isArray(message.content)
+        ? message.content.filter((part: any) => part?.type === "text").map((part: any) => part.text).join("\n")
+        : "";
+    const advisory = softAdvisoryText();
+    return !!advisory && text.replace(/\s+/g, " ").trim() === advisory;
+  };
 
   pi.on("before_provider_request", (event, ctx) => {
     if (pendingUserQueryCheckpointName) {
@@ -4360,11 +4775,21 @@ ${checkpointListForInterruption(ctx)}`;
         });
       }
     }
-    if (!postJumpTurnProtected && !hardPressureActive()) return;
+    // Which turns this hook inspects. Wider than the original hard-pressure-only
+    // gate: the output-margin raise below exists so a forced jump can still be
+    // written, and the turns that owe that payload are not only the ones whose
+    // hard-pressure flags happen to be latched. The emergency zone arms long
+    // before `hardFired` does, and pi's truncated-tool loop keeps re-asking for
+    // the payload after those flags clear — inspecting only latched-hard turns
+    // left those requests under pi's 4096-token reservation, which is how bug1's
+    // jump truncated forever.
+    if (!postJumpTurnProtected && !hardPressureActive()
+      && !emergencyPressureArmed() && jumpTruncationStreak === 0) return;
     const asRecord = (value: unknown): Record<string, any> | undefined =>
       value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : undefined;
     const payload = asRecord(event.payload);
-    const request = asRecord(payload?.body) ?? payload;
+    const payloadBody = asRecord(payload?.body);
+    const request = payloadBody ?? payload;
     const messageList = Array.isArray(request?.messages)
       ? request.messages
       : Array.isArray(request?.input) ? request.input : [];
@@ -4418,9 +4843,11 @@ ${checkpointListForInterruption(ctx)}`;
     // needs only answer tokens. When pi's margin drives max_tokens negative it
     // clamps to 1, truncating the payload that is supposed to preserve the run.
     // Raise the cap so the jump answer gets `outputMarginFloorTokens` instead.
-    if (config.outputMarginFloorTokens === null || !request || !hardPressureActive()) return;
-    const usage = ctx.getContextUsage();
-    const contextWindow = usage?.contextWindow ?? ctx.model?.maxTokens ?? 0;
+    if (config.outputMarginFloorTokens === null || !request) return;
+    const contextWindow = positiveTokenCount(ctx.getContextUsage()?.contextWindow)
+      ?? positiveTokenCount((ctx.model as { contextWindow?: unknown } | undefined)?.contextWindow)
+      ?? positiveTokenCount(ctx.model?.maxTokens)
+      ?? 0;
     if (contextWindow <= 0) return;
     // Size the input with the same figure the emergency zone is measured against:
     // pi's reported usage for the shared prefix plus the enhanced estimator for
@@ -4453,10 +4880,16 @@ ${checkpointListForInterruption(ctx)}`;
       piMarginTokens: 4096,
       floorTokens: config.outputMarginFloorTokens,
       maxTokensField: currentField,
+      requestLocation: payloadBody ? "body" : "payload",
       previousMaxTokens: currentCap,
       nextMaxTokens: nextCap,
     });
-    return { ...request, [currentField]: nextCap };
+    // pi replaces the entire payload with whatever this returns, so the raised cap
+    // must go back exactly where it was found. Most providers hand the hook flat
+    // request params; a `{ body: … }` envelope would lose its wrapper if the
+    // patched body were returned on its own.
+    const patched = { ...request, [currentField]: nextCap };
+    return payloadBody ? { ...payload, body: patched } : patched;
   });
 
   const readLoadoutOverride = {
@@ -4512,7 +4945,13 @@ ${checkpointListForInterruption(ctx)}`;
 
   // Shared parameter fragments so the headless contract can advertise the
   // jump without the interaction-only task_completed parameter.
-  const jumpTargetParam = Type.Number({ multipleOf: 1, description: "Numeric checkpoint ID returned by checkpoint_create or shown by checkpoint_list; must always be the first parameter before payload." });
+  // The id is declared as text on purpose. Engines that stream a tool call's
+  // properties in a fixed order emit string parameters before numeric ones, so a
+  // numeric id only arrives after the whole payload has streamed — too late to
+  // abort a wrong target or to show `#N` while the payload is generating. As text
+  // the id lands in the first deltas. Other providers still send a bare number;
+  // pi-ai coerces it to text during validation, and execute accepts either.
+  const jumpTargetParam = Type.String({ description: "Checkpoint ID returned by checkpoint_create or shown by checkpoint_list, written as text (for example \"14\"); must always be the first parameter before payload." });
   const jumpPayloadParam = Type.String({ description: "Payload that meticulously preserves all relevant knowledge acquired since the target checkpoint and includes planned next steps." });
   const jumpParams = Type.Object({
     target: jumpTargetParam,
@@ -4521,14 +4960,16 @@ ${checkpointListForInterruption(ctx)}`;
   });
   const executeCheckpointJump = async (
     _id: string,
-    params: { target: number; payload: string; task_completed?: boolean },
+    params: { target: number | string; payload: string; task_completed?: boolean },
     _signal: AbortSignal | undefined,
     _update: ((update: any) => void) | undefined,
     ctx: ExtensionContext,
   ) => {
     const sm = manager(ctx);
     const headless = isHeadlessSession(sm);
-    let checkpointId = params.target;
+    // A model that was shown `target` as text can send it quoted; accept either
+    // form so a valid jump is not rejected over JSON formatting.
+    let checkpointId = typeof params.target === "string" ? Number(params.target.trim()) : params.target;
     let target = resolveCheckpointId(sm, checkpointId);
     let autoJumped = false;
     // A rejected target is a dead end for a headless child: it has no user to
@@ -4563,6 +5004,7 @@ ${checkpointListForInterruption(ctx)}`;
     }
     const taskCompleted = headless || autoResume ? false : (params.task_completed ?? false);
     jumpPending = true;
+    jumpTruncationStreak = 0;
     cancelHardInterruptionForJump();
     if (headless) {
       // A headless child has to free workspace inside the same invocation: a
@@ -4636,10 +5078,10 @@ ${checkpointListForInterruption(ctx)}`;
     pi.registerTool({
       ...readLoadoutOverride,
       name: "checkpoint_jump", label: "Jump to checkpoint",
-      description: "Jump to a numeric checkpoint and continue with the supplied payload. The target id must always be the first parameter before payload.",
+      description: "Jump to a checkpoint and continue with the supplied payload. Always write the target id before payload.",
       promptSnippet: "Jump to a checkpoint after completing a unit of work; always include a relevant payload.",
       parameters: Type.Object({
-        target: Type.Number({ multipleOf: 1, description: "Numeric checkpoint ID returned by checkpoint_create." }),
+        target: Type.String({ description: "Checkpoint ID returned by checkpoint_create, written as text (for example \"14\"); always write it before payload." }),
         payload: jumpPayloadParam,
       }),
       renderCall(args, theme, context) { return renderJumpCall("checkpoint_jump", args, theme, context); },

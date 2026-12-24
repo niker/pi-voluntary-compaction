@@ -1,7 +1,7 @@
 {
   "name": "pi-voluntary-compaction",
-  "version": "1.0.17",
-  "description": "Voluntary agent-driven context compaction suite for Pi harness",
+  "version": "1.0.18",
+  "description": "Agent-driven context management and garbage collection suite. No compaction is needed with this installed.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
