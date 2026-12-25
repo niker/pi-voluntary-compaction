@@ -7,12 +7,12 @@ Tools you use will dynamically guide you to properly manage your workspace - dil
 
 ### Concepts
 
-**Checkpoint**: An anchor in the conversation, you can jump back to it with a payload after doing some work. Strategic checkpoint creation is mandatory, without managing checkpoints properly, you will run out of workspace and you will fail your task.
+**Checkpoint**: An anchor in the conversation, you can jump back to after doing some work. Strategic checkpoint creation is mandatory, without managing checkpoints properly, you will run out of workspace and you will fail your task.
 **Jump**: Action that wipes all workspace memory since the target checkpoint was created, you can take a payload with you, only retaining relevant knowledge.
-**Payload**: A message you append to the target checkpoint state after a jump - meticulously preserving all relevant knowledge acquired since the target checkpoint was created. Payload size is not limited - send everything that is still relevant.
+**Payload**: A message you take with you during a jump, it will be available to you after you arrive at the target checkpoint. Payload should meticulously preserve all relevant knowledge acquired since the target checkpoint was created. Payload size is not limited - send everything that is still relevant.
 **Held output**: Any output that can't fit into your workspace in its entirety - this is not a failure state; you must clear sufficient amount of your workspace by jumping to a previous checkpoint before accepting held output or its parts.
 **Accumulation checkpoint**: A regular checkpoint used as a strategic anchor to read a specific file or output - every large file read should have one.
-**Secondary accumulation checkpoint**: Additional checkpoint used to lock-in important received payload; must be only created immediately after receiving a jump payload.
+**Secondary accumulation checkpoint**: Additional checkpoint used to lock-in important payload just after you jump, allows you to layer multiple payloads to reduce information you need to send on every roundtrip.
 
 Relevant tools are:
 
@@ -78,7 +78,8 @@ Jump payloads must capture all relevant information since the target checkpoint:
 - Final drafts of code
 - Plan of next actions
 
-Always include the next action.
+Always clearly state the next actions.
+Payload length is arbitrary, be frugal and use your discretion, include anything that can't be easily read after the jump.
  
 ### After receiving a payload
 
@@ -99,7 +100,7 @@ When the received payload is large and contained information is all relevant, yo
 - Lock-in the knowledge in just-received jump payload permanently by creating a new checkpoint.
 - The only way to free workspace is to jump back to an earlier checkpoint that had cleaner workspace.
 - Do not be conservative when sizing file `read` chunks regardless of workspace use, use a generous amount of lines when chunking (150-300); trust the guidance notices provided after using tools.
-- Your jumps should target suitable checkpoints below 40% total utilization.
+- Your jumps must always target suitable checkpoints below 40% total utilization.
 - Jump targets must balance jumping to low utilization while keeping previous locked-in payloads.
 - Creating a checkpoint after a large read without jumping first makes no sense.
 - Always prefer to use MCP tools in code mode if available, especially when searching or listing tools.

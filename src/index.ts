@@ -4900,7 +4900,7 @@ ${checkpointListForInterruption(ctx)}`;
     }),
   };
   const createParams = Type.Object({
-    name: Type.String({ description: "Descriptive checkpoint name; it does not need to be unique." }),
+    name: Type.String({ description: "Descriptive checkpoint name, at most one sentence; it does not need to be unique." }),
   });
   const createCheckpoint = async (_id: string, params: Static<typeof createParams>, _signal: AbortSignal, _update: (update: any) => void, ctx: ExtensionContext) => {
     const name = params.name.trim();
@@ -4914,7 +4914,7 @@ ${checkpointListForInterruption(ctx)}`;
     name: "checkpoint_create", label: "Create checkpoint",
     description: "Creates a new checkpoint to which you can jump after doing work.",
     promptSnippet: "Create a checkpoint to which you can jump after doing work.",
-    promptGuidelines: ["Always create a checkpoint before large reads, before series of bash commands, after initial clarification of your assignment (what does the user actually want me to do)."],
+    promptGuidelines: ["Always create a checkpoint before large reads, before series of bash commands, after initial clarification of your assignment (what does the user actually want me to do). Checkpoint is only a labeled anchor in time and does not carry any data."],
     parameters: createParams,
     execute: createCheckpoint,
   });
@@ -5071,7 +5071,7 @@ ${checkpointListForInterruption(ctx)}`;
       name: "checkpoint_create", label: "Create checkpoint",
       description: "Creates a new checkpoint to which you can jump after doing work.",
       promptSnippet: "Create a checkpoint to which you can jump after doing work.",
-      promptGuidelines: ["Always create a checkpoint before large reads, before series of bash commands, after initial clarification of your assignment (what does the user actually want me to do)."],
+      promptGuidelines: ["Always create a checkpoint before large reads, before series of bash commands, after initial clarification of your assignment (what does the user actually want me to do). Checkpoint is only a labeled anchor in time and does not carry any data."],
       parameters: createParams,
       execute: createCheckpoint,
     });
@@ -5079,7 +5079,7 @@ ${checkpointListForInterruption(ctx)}`;
       ...readLoadoutOverride,
       name: "checkpoint_jump", label: "Jump to checkpoint",
       description: "Jump to a checkpoint and continue with the supplied payload. Always write the target id before payload.",
-      promptSnippet: "Jump to a checkpoint after completing a unit of work; always include a relevant payload.",
+      promptSnippet: "Jump to a checkpoint after completing a unit of work; always include a relevant payload; target a checkpoint below 40% utilization.",
       parameters: Type.Object({
         target: Type.String({ description: "Checkpoint ID returned by checkpoint_create, written as text (for example \"14\"); always write it before payload." }),
         payload: jumpPayloadParam,

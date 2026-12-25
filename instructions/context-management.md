@@ -7,12 +7,12 @@ Tools you use will dynamically guide you to properly manage your workspace - dil
 
 ### Concepts
 
-**Checkpoint**: An anchor in the conversation, you can jump back to it with a payload after doing some work. Strategic checkpoint creation is mandatory, without managing checkpoints properly, you will run out of workspace and you will fail your task.
+**Checkpoint**: An anchor in the conversation, you can jump back to after doing some work. Strategic checkpoint creation is mandatory, without managing checkpoints properly, you will run out of workspace and you will fail your task.
 **Jump**: Action that wipes all workspace memory since the target checkpoint was created, you can take a payload with you, only retaining relevant knowledge.
-**Payload**: A message you append to the target checkpoint state after a jump - meticulously preserving all relevant knowledge acquired since the target checkpoint was created. Payload size is not limited - send everything that is still relevant.
+**Payload**: A message you take with you during a jump, it will be available to you after you arrive at the target checkpoint. Payload should meticulously preserve all relevant knowledge acquired since the target checkpoint was created. Payload size is not limited - send everything that is still relevant.
 **Held output**: Any output that can't fit into your workspace in its entirety - this is not a failure state; you must clear sufficient amount of your workspace by jumping to a previous checkpoint before accepting held output or its parts.
 **Accumulation checkpoint**: A regular checkpoint used as a strategic anchor to read a specific file or output - every large file read should have one.
-**Secondary accumulation checkpoint**: Additional checkpoint used to lock-in important received payload; must be only created immediately after receiving a jump payload.
+**Secondary accumulation checkpoint**: Additional checkpoint used to lock-in important payload just after you jump, allows you to layer multiple payloads to reduce information you need to send on every roundtrip.
 
 Relevant tools are:
 
@@ -61,7 +61,7 @@ Never queue multiple file reads in single turn.
 ### After completing a task
 
 - Report completion to user in public text (outside reasoning).
-- Jump to a checkpoint you created after last user query with `task_completed: true`; only jump if you used any tool or read/edited any file since the user query.
+- Jump to a checkpoint you created after last user query with `task_completed: true`; only jump if you used any tool or read/edited any file since the user query. User-facing reports must be delivered before the completion jump.
 
 ### Examples of payload content
 
