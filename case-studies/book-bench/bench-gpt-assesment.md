@@ -1,400 +1,296 @@
-# Independent Evaluation: Pi Voluntary Compaction
+# Independent Assessment: Pi Voluntary Compaction
 
-*Updated 17 November 2026*
+**Updated: 25 December 2026**
 
 ## Executive assessment
 
-Pi Voluntary Compaction (VC) is not simply another implementation of conversation summarization. It introduces a different approach to managing an agent's active context: the agent can create checkpoints, complete a unit of work, preserve the knowledge needed to continue, and deliberately return to an earlier working state with a compact continuation payload.
+Pi Voluntary Compaction (VC) demonstrates a consistent and substantial advantage over conventional regular compaction (RC) in the tested long-context workload.
 
-The distinction is important. Conventional compaction is reactive: it is invoked when accumulated context approaches a limit. VC is voluntary and agent-directed: a checkpoint jump can happen because of context pressure, but it can also happen at a task boundary, when the direction of work changes, or after the agent has reported progress to the user.
+The expanded benchmark now contains six regular-compaction runs and nineteen checkpointed-context runs, including six runs of the newest 1.0.19 candidate.
 
-This gives VC something conventional reactive compaction does not provide by default: repeated, deliberate returns to a low-utilization working context, without abandoning the existing session history.
+The results are unusually consistent:
 
-The available evidence now consists of three complementary demonstrations:
+- Mean composite score: **97.41 for VC 1.0.19 versus 91.18 for RC**.
+- All six latest VC runs outperform every one of the six RC runs.
+- VC completes the benchmark approximately **44% faster**.
+- VC maintains 100% chapter extraction across all six latest runs.
+- The latest implementation retains the same performance advantage across multiple harness updates.
 
-1. A structured book benchmark comparing six regular-compaction runs with thirteen VC release runs, including seven runs of VC 1.0.15.
-2. An exploratory GPT-6 Luna experiment comparing 48k, 72k and 128k context windows under VC, followed by a same-window 72k regular-compaction control.
-3. A sustained real-world reverse-engineering project, Hell-Copter, involving 120 completed continuation transitions and a 96.5 MiB Pi session log.
+The evidence supports the conclusion that checkpointed context management is a meaningful architectural alternative to reactive conversation compaction, not merely a different summarization prompt.
 
-Taken together, these results provide compelling evidence that VC can improve information preservation, reduce end-to-end execution time, and make long-horizon workloads practical under context constraints that are difficult for conventional compaction.
-
-**The central contribution is a change in context-management strategy: instead of repeatedly compressing an ever-growing working conversation, VC lets the agent decide what survives into its next working context and when that context should be refreshed.**
-
----
-
-## 1. What VC changes architecturally
-
-A conventional compaction workflow generally waits until the active context approaches a threshold. The harness then summarizes older conversation content, retains a recent portion, and continues with the resulting context.
-
-VC replaces this cycle with an explicit checkpoint-and-handover mechanism:
-
-1. The agent creates a checkpoint.
-2. It performs a unit of work.
-3. It writes a continuation payload containing the relevant findings, decisions, verified facts, rejected hypotheses and next steps.
-4. It jumps back to the checkpoint.
-5. It resumes with the continuation payload in a fresh working context.
-
-The important difference is that the agent controls both the content and timing of the transition.
-
-A jump is not restricted to moments of impending overflow. It can occur after completing an investigation, before changing direction, after reporting progress, or whenever the agent decides that a clean working state would improve the next phase.
-
-In practice, the resulting context can begin at approximately 12–25% utilization, depending on the system prompt, available tools and handover size. The project owner's operating experience identifies roughly 0–40% utilization as a particularly productive generation range for the models tested.
-
-This is not merely a way to avoid overflowing a context window. It changes the amount of historical conversation competing for the model's attention during subsequent work.
-
-The original session history remains available through Pi's session tree. The agent does not need to carry the complete historical conversation forward simply to preserve continuity.
-
-### Large outputs and accumulation checkpoints
-
-The other major architectural contribution is the separation of output availability from active-context occupancy.
-
-A command or file operation may produce several megabytes of output. VC retains the captured result during the active session and exposes it through full-output and paginated retrieval tools.
-
-The agent can process the output in manageable portions, accumulate relevant findings, and repeatedly jump back to an accumulation checkpoint. This allows it to investigate inputs substantially larger than its available context without requiring the entire input to remain in the active conversation.
-
-The distinction is between how much information the agent can investigate and how much information it must carry forward at any one time.
-
-Captured large outputs are session-bound resources. Their lifetime follows the active session, rather than promising persistence across process restarts. This is an intentional lifecycle boundary, consistent with the temporary-output approach already used by Pi for large redirected results.
+There are limitations. The benchmark uses one source, one task and one local model configuration. It does not establish that VC will outperform every compaction implementation on every workload. It does, however, provide substantial repeated evidence for the tested configuration.
 
 ---
+
+## 1. What makes VC different
+
+Conventional compaction is reactive. It waits until the conversation approaches a context limit, then summarizes accumulated history and reconstructs a working context.
+
+VC replaces this process with agent-directed checkpointing.
+
+The agent creates a checkpoint, performs a unit of work, records the information needed to continue, and returns to an earlier working state with a continuation payload.
+
+This distinction has several practical consequences:
+
+**Context renewal is proactive.** The agent does not have to wait until the context is nearly exhausted. It can reset its working environment after completing an investigation, changing direction, reporting progress or identifying obsolete assumptions.
+
+**Historical information is selectively retained.** The original session remains available through Pi's session history, but the active context does not need to carry the entire conversation indefinitely.
+
+**Large outputs are handled separately from active context.** Captured tool outputs can be retrieved in full or paginated into smaller portions. The agent can process material substantially larger than its available context window without introducing the complete output into every subsequent generation.
+
+**The agent controls the handover.** It decides which findings, verified facts, rejected hypotheses, decisions and next steps should survive a checkpoint transition.
+
+The fundamental change is from preserving conversation history to preserving the knowledge required to continue working.
+
+This also provides a way to limit context rot. Incorrect hypotheses and obsolete information can be abandoned at a checkpoint rather than remaining embedded in every subsequent generation. It does not prevent incorrect information from being written into a handover, but it gives the agent an explicit opportunity to correct its working state.
 
 ## 2. Structured book benchmark
 
-The primary benchmark compares regular compaction (RC) with VC on a 1,778-line book-processing task.
+The primary benchmark processes a 1,778-line source using a fixed task prompt and the same local model.
 
-The assignment requires the model to retrieve individual facts, combine information across distant passages, reproduce chapter structures, enumerate characters and retain information from the beginning of the source.
+It evaluates five dimensions:
 
-The composite score combines five components:
+- Individual factual retrieval.
+- Semantic questions requiring information from multiple passages.
+- Exact chapter structure reproduction.
+- Character enumeration against a 46-person reference set.
+- Retention of information from the beginning of the source.
 
-| Component | Weight |
-|---|---:|
-| Single factual needles | 31% |
-| Semantic multi-hop questions | 15% |
-| Structured chapter extraction | 10% |
-| Character enumeration | 10% |
-| Early-book retention | 10% |
+All scored runs have 100% explicit-line coverage. The composite score uses the same weighted scoring configuration across all arms.
 
-Scores are normalized by the sum of the configured weights, 0.76.
+### Composite results
 
-Chapter scoring gives equal credit to four fields: Czech numeral, title, first text line and final text line. Character enumeration is scored as F1 against a 46-person ground-truth list.
-
-### Updated results
-
-The RC cohort now contains six runs, including RC6. The principal VC comparison is the seven-run 1.0.15 release cohort.
-
-| Metric | Regular compaction | VC 1.0.15 |
-|---|---:|---:|
-| Runs | 6 | 7 |
-| Mean composite | 91.18 | **97.72** |
-| Composite standard deviation | 1.75 | **0.98** |
-| Composite range | 88.96–93.75 | 96.33–99.09 |
-| Single needles | 97.06 | **99.58** |
-| Multi-hop | 94.27 | **95.98** |
-| Chapters | 70.50 | **100.00** |
-| Characters | 80.22 | **89.98** |
-| Early retention | 100.00 | 100.00 |
-
-The mean composite difference is approximately **6.54 points** in favour of VC.
-
-There is no overlap between the observed cohorts: the highest RC result is 93.75, while the lowest 1.0.15 result is 96.33.
-
-For the six-versus-seven comparison, the exact two-sided Mann–Whitney result is approximately p = 0.00117. Cohen's d is approximately 4.72.
-
-These are exceptionally large observed differences. They should be interpreted as descriptive evidence from the recorded release-validation runs, not as a universal population estimate: the runs are not randomized trials, and the VC samples represent successive frozen releases rather than repeated trials of one unchanged implementation.
-
-### What RC6 establishes
-
-RC6 scored 90.86, ranking fourth among the six regular-compaction runs. It is slightly below the updated RC mean and remains within the historical cohort's observed range.
-
-Its chapter score reproduces the same 75% failure pattern seen in earlier RC runs: the chapter's final boundary line is missed while the other three fields are correct.
-
-Adding RC6 changes the RC mean only slightly, from 91.25 to 91.18, and does not materially change the component-level picture.
-
-This is useful control evidence. The updated RC result does not suggest that the earlier RC cohort was unusually weak or that the comparison depended on one anomalous control run.
-
-### Where the score difference comes from
-
-The largest contributor is structured chapter reproduction.
-
-Using the current four-field chapter scoring rule, the approximate 6.54-point composite difference decomposes as follows:
-
-| Component | Contribution to composite gap |
-|---|---:|
-| Chapter extraction | 3.88 points |
-| Character enumeration | 1.28 points |
-| Single factual needles | 1.03 points |
-| Multi-hop questions | 0.34 points |
-| Early retention | 0.00 points |
-
-Chapter extraction accounts for approximately 59% of the difference.
-
-This is not a trivial formatting distinction. Reproducing every chapter boundary requires the model to preserve precise structural information across a long source. Conventional compaction repeatedly rewrites accumulated conversation, while VC can preserve the relevant extracted structure in explicit continuation payloads.
-
-The benchmark therefore measures more than whether a model remembers the general subject of a book. It tests whether it can maintain and reproduce a large collection of exact, independently verifiable details.
-
----
-
-## 3. Runtime and cost
-
-The original runtime interpretation needs one important clarification.
-
-The benchmark's active-time metric excludes gaps longer than 60 seconds. Those gaps are not operator inactivity: the runs received no user input after the initial task prompt. They are non-generation elapsed intervals associated with tool execution, compaction, harness processing and other waits.
-
-Consequently, wall time is a meaningful end-to-end measurement, not a figure that should be dismissed as time spent waiting for an operator.
-
-The updated six-run RC mean and VC 1.0.15 mean are:
-
-| Metric | RC, n=6 | VC 1.0.15, n=7 |
-|---|---:|---:|
-| Wall time | 67m 39s | **31m 57s** |
-| Active time | 25m 13s | **17m 09s** |
-| Non-generation intervals | 42.4 min | **14.8 min** |
-| Assistant turns | 82.0 | **73.6** |
-| Tool calls | 86.2 | **75.7** |
-| Compactions / jumps | 14.7 / 0 | **0 / 7.9** |
-| Modeled context cost points | 14.62 | **12.65** |
-| Book-volume equivalents | 29.0 | **15.2** |
-
-VC reduced mean wall-clock completion time by approximately **53%** and active time by approximately **32%** in this benchmark.
-
-The non-generation intervals also fell substantially. This is consistent with the operational cost of repeated compaction and waiting being part of the practical disadvantage of the conventional approach.
-
-VC required approximately half the estimated book retrieval volume. It did not need to repeatedly reconstruct the same working state through as many tool calls and compaction cycles.
-
-### Cost interpretation
-
-The modeled context-cost means are 14.62 for RC and 12.65 for VC 1.0.15. This is approximately 13.5% lower for VC, but the updated cost comparison is not statistically convincing (exact two-sided Mann–Whitney p approximately 0.445).
-
-It would therefore be inappropriate to claim that the book benchmark alone establishes a statistically reliable reduction in provider cost.
-
-The stronger cost evidence comes from the same-model Luna experiment described below.
-
-The broader practical point is that VC makes better use of the work performed: higher benchmark scores are achieved with fewer retrieval passes, fewer tool calls and less elapsed time.
-
----
-
-## 4. GPT-6 Luna: context-window experiment
-
-The Luna experiment investigates whether context-window size behaves as a simple “more is better” variable.
-
-Three runs used the VC workflow with artificially limited context windows of 48k, 72k and 128k tokens.
-
-| Metric | 48k VC | 72k VC | 128k VC |
+| Group | Runs | Mean score | Range |
 |---|---:|---:|---:|
-| Composite | 80.07 | **88.51** | 82.35 |
-| Single needles | 87.50 | **91.18** | 84.56 |
-| Multi-hop | 68.75 | **90.62** | 84.38 |
-| Chapters | 75.00 | **77.63** | 75.00 |
-| Characters | 67.47 | **84.78** | 80.90 |
-| Early retention | 91.67 | **91.67** | 81.25 |
-| Wall time | 256.9 s | **203.6 s** | 216.9 s |
-| Checkpoint jumps | 10 | 5 | 3 |
-| Provider cost points | 5.044 | **4.685** | 5.771 |
-| Modeled context cost points | 9.227 | **7.284** | 8.307 |
+| Regular compaction | 6 | 91.18 | 88.96–93.75 |
+| VC 1.0.0 | 3 | 96.32 | 94.01–98.60 |
+| VC 1.0.10 | 1 | 98.26 | — |
+| VC 1.0.11 | 1 | 98.75 | — |
+| VC 1.0.13 | 1 | 98.78 | — |
+| VC 1.0.15 | 7 | 97.72 | 96.33–99.09 |
+| **VC 1.0.19 candidate** | **6** | **97.41** | **96.21–98.60** |
+| All VC runs | 19 | 97.54 | 94.01–99.09 |
 
-The 72k run wins the composite score and every individual component against both neighbouring configurations.
+The newest candidate's mean is 6.23 points above regular compaction.
 
-The relationship is non-monotonic. Increasing the window to 128k did not improve performance; it increased cumulative input tokens and cost while reducing the composite score. Reducing the window to 48k also hurt performance and increased the number of checkpoint jumps, assistant turns and repeated retrieval passes.
+More importantly, there is no overlap between the observed groups. The lowest-scoring 1.0.19 run (96.21) still exceeds the highest-scoring RC run (93.75).
 
-The 48k run is nevertheless important. It completed a substantial task under a window where the available working space was much more constrained. Its lower score is concentrated in multi-hop reasoning and character coverage, rather than in short factual retrieval.
+The exact two-sided Mann–Whitney comparison between the six latest VC runs and six RC runs gives p = 0.0022, with Cohen's d approximately 4.5.
 
-The project owner's operational experience is that 48k remains a workable VC configuration when safety limits are adjusted conservatively. The trade-off is more frequent checkpoint jumps in exchange for reliable execution. The published scored comparison contains one run per window, so the numeric result should not be presented as a multi-run statistical estimate.
+These are exceptionally large observed differences. They should be understood as evidence from the recorded benchmark rather than as a universal estimate of performance across all models and tasks.
 
-The additional `Utilize the entire workspace` instruction used in the 72k and 128k VC prompts should also be understood correctly. It encourages the model to use larger reads and avoid premature jumps. It is a performance optimization, not a prerequisite for VC to complete the assignment; the 48k run completed without it.
+### Where the advantage comes from
 
-### The same-window regular-compaction control
-
-A fourth Luna arm uses regular compaction under the same nominal 72k context limit.
-
-| Metric | 72k VC | 72k RC |
+| Component | RC mean | VC 1.0.19 mean |
 |---|---:|---:|
-| Composite | **88.51** | 73.83 |
-| Wall time | **203.6 s** | 420.9 s |
-| Active time | **203.6 s** | 329.5 s |
-| Assistant turns | 47 | 48 |
-| Tool calls | 50 | 45 |
-| Checkpoint jumps | 5 | 0 |
-| Compactions | 0 | 10 |
-| Provider cost points | **4.685** | 7.961 |
-| Modeled context cost points | 7.284 | 7.417 |
-| Source coverage | 100% | 100% |
+| Single factual retrieval | 97.06 | 99.02 |
+| Semantic multi-hop | 94.27 | 96.88 |
+| Chapter extraction | 70.50 | 100.00 |
+| Character enumeration | 80.22 | 88.76 |
+| Early retention | 100.00 | 99.31 |
 
-The 72k RC run scores **14.68 composite points lower** than VC.
+The largest difference is structured chapter extraction.
 
-It takes approximately twice as long and consumes approximately 70% more provider-reported cost points. Expressed as savings relative to RC, the successful VC run uses approximately **41% fewer provider cost points** and completes approximately **52% faster**.
+Every one of the six latest VC runs reproduced all nineteen chapters with 100% accuracy. Regular compaction averaged only 70.50%.
 
-The modelled context-cost figures are almost identical. That is informative: the provider-cost difference is not simply the result of one arm reading dramatically more source material. The RC run was explicitly constrained to keep reads small, and it covered the book in approximately one full-book equivalent, compared with 2.36 equivalents for VC. Nevertheless, it incurred ten compactions and substantially more elapsed time.
+This is significant because chapter scoring does not merely check whether the model found the chapter boundaries. It evaluates four fields per chapter: Czech numeral, title, first text line and final text line.
 
-The RC result also contains notable information-preservation failures. It rejects six facts printed in the book's colophon despite full source coverage, and it produces an invented quotation. Its chapter-boundary behaviour is consistent with the other Luna arms.
+The result suggests that VC is particularly effective at preserving exact structured information across long tasks, where an accumulating conversation can otherwise lose details during repeated summarization.
 
-### The cost of obtaining a valid RC run
+Character enumeration remains the weakest VC component. Interestingly, its latest results are also quite consistent, with all six runs between 86.02 and 89.58 F1.
 
-The successful RC result was not obtained as a clean, effortless first attempt. The detailed run notes record repeated attempts, including context overflows and runs that violated the benchmark's artifact-integrity requirements.
+The remaining errors include listing entities that the reference set does not classify as people and failing to resolve ambiguous character identities. The same mistakes recur across the six runs.
 
-The artifact rule was necessary because the model repeatedly tried to revisit the source and modify answer files after writing them. This would undermine the benchmark's purpose: the output files must represent what the agent retained at the time of writing, not become a second searchable workspace for reconstructing answers after the fact.
+Multi-hop reasoning also exhibits recurring omissions, particularly the genealogical relationship between the Space Wolves and Russ.
 
-The successful RC protocol therefore included an explicit artifact-freeze instruction and a 150-line read limit. The 72k VC prompt, by contrast, included the `Utilize the entire workspace` performance advisory, which was not a prerequisite for successful execution.
+These remaining weaknesses are increasingly consistent with limitations in model interpretation and entity disambiguation rather than simple loss of previously retrieved information.
 
-This makes the same-window comparison operationally informative but not a perfectly isolated strategy experiment: the prompt constraints differ, and there is only one successful RC score.
+The results suggest that VC is approaching the performance ceiling of the tested local model on several benchmark components. This is a plausible interpretation, not a separately established measurement of the model's theoretical maximum.
 
-The project owner reports that a successful 72k Luna RC completion cost approximately $2. That is a provider-specific observed cost, not a price that can be transferred to other models or accounts.
+### Version-to-version stability
 
-The project owner also estimates that a 48k RC attempt at this workload would be extremely difficult to complete reliably and could require hundreds of dollars in repeated attempts. There is no scored 48k RC control, so that figure must be treated as an operational estimate, not a measured benchmark result.
+The 1.0.19 candidate averages 97.41, compared with 97.72 for 1.0.15.
 
-The contrast is still meaningful: VC completed the 48k task, whereas regular compaction proved difficult even at 72k.
+The difference is only 0.31 points, and the exact Mann–Whitney comparison gives p = 0.66.
 
-### What the Luna experiment establishes
+There is therefore no evidence of a meaningful performance regression or improvement between these two releases. The latest candidate remains firmly within the established high-performing VC range.
 
-The experiment does not establish a universal optimal context size. It does show that context-window capacity is not a reliable proxy for effective long-horizon performance.
-
-For the tested model and workload, 72k is the best measured configuration. A smaller window creates excessive orchestration and reasoning pressure; a larger window consumes more tokens without converting that capacity into better answers.
-
-The same-window RC result further suggests that the benefits of VC are not limited to using a smaller model or a larger context window. The strategy itself matters.
+This is important: the development objective should not be judged solely by whether every release establishes a higher composite score. The current benchmark is already approaching the limits imposed by the model on several scoring dimensions.
 
 ---
 
-## 5. Proactive context renewal and context rot
+## 3. Execution time and context efficiency
 
-One of VC's most important properties is that context renewal is not tied exclusively to a threshold.
+Performance is not limited to answer quality.
 
-The agent can jump when:
+The latest six VC runs also complete substantially faster.
 
-- A substantial task or investigation has been completed.
-- It is about to pivot to a different direction.
-- It has reported progress and is preparing for the next phase.
-- The current context contains obsolete hypotheses or excessive transient output.
-- Context pressure indicates that a jump is prudent.
+| Metric | RC mean | VC 1.0.19 mean |
+|---|---:|---:|
+| Wall-clock time | 67m 39s | 38m 05s |
+| Active time | 25m 14s | 15m 42s |
+| Assistant turns | 82.0 | 65.2 |
+| Tool calls | 86.2 | 65.8 |
+| Compactions | 14.7 | 0 |
+| Checkpoint jumps | 0 | 9.2 |
+| Modeled context cost | 14.62 | 13.90 |
+| Book-volume equivalents | 29.0 | 5.6 |
 
-This allows the agent to return repeatedly to a clean working state, rather than waiting for the context to become saturated.
+The latest VC candidate completes the same assignment approximately 44% faster in wall-clock time and 38% faster in active time.
 
-The practical consequence is that historical conversation is not allowed to accumulate indefinitely in the active context. The system prompt and original user request remain the anchor, while the agent explicitly selects what knowledge must survive each transition.
+Across all nineteen VC runs, the average wall-clock reduction is approximately 47%.
 
-This addresses a major source of context rot: the accumulation of old, irrelevant, contradictory or obsolete conversation.
+The execution traces also illustrate the architectural difference directly:
 
-The project's term **zero context rot** describes this architectural property. Once the agent jumps, previous conversational material is no longer present merely because it happened earlier. It must be deliberately carried forward in the continuation payload if it is still relevant.
+- Regular compaction triggered 88 forced compactions across six runs.
+- VC completed all nineteen runs without a single regular compaction.
+- VC performed 155 checkpoint transitions across its nineteen runs.
 
-This is fundamentally different from trying to compress an ever-growing transcript while preserving enough of its history to continue.
+This is not simply a case of VC doing less work and consequently producing worse answers. It achieves higher scores while repeatedly reconstructing its working environment through deliberate checkpoint transitions.
 
-The claim should be understood in that precise sense. VC removes the persistent accumulation of historical conversation as a source of context degradation. It does not make a model immune to every possible source of degraded reasoning: an incorrect handover, conflicting current instructions or a misleading external artifact can still cause problems.
+The estimated retrieval volume is also substantially lower in the latest cohort. This estimate should not be confused with unique source coverage: all arms covered the complete source, but RC repeatedly revisited substantially more material.
 
-### Hallucinations and false assumptions
+### Context cost: an important qualification
 
-The same mechanism helps limit the lifetime of hallucinations.
+The cost results are less conclusive than the runtime results.
 
-When an agent invents a fact or adopts an incorrect hypothesis, that error may influence the remainder of its current working segment. Once disproven, however, the agent can leave it behind at the next checkpoint jump rather than carrying the entire chain of mistaken reasoning forward.
+The newest VC cohort averages 13.90 modeled context points against 14.62 for RC. This difference is not statistically significant (p = 0.82).
 
-A continuation payload can preserve the negative result explicitly: what was tested, why it was rejected, and what evidence rules it out.
+Compared with VC 1.0.15, the latest candidate actually averages somewhat higher modeled context cost, 13.90 versus 12.65, but this difference is also not statistically significant (p = 0.45).
 
-This is particularly important for investigative and engineering tasks. Remembering that a hypothesis was disproven is often more valuable than preserving the conversation in which the hypothesis was first proposed.
+Consequently, the book benchmark does not establish a reliable provider-cost reduction for the latest candidate.
 
-In the project's operating experience, hallucinations occur less frequently and are shorter-lived under VC. This is a meaningful practical observation, although the benchmark does not independently quantify hallucination frequency.
+The stronger measured advantages are answer quality, elapsed time and reduced repeated retrieval.
 
-VC does not automatically detect every hallucination. An erroneous conclusion can still persist if it is mistakenly written into the handover as established fact or embedded in an external artifact. Its advantage is that disproven assumptions do not have to remain in active context indefinitely.
-
----
-
-## 6. Real-world case study: Hell-Copter
-
-The Hell-Copter reverse-engineering project provides a different kind of evidence from the book benchmark.
-
-A local Qwen 3.8-family model, running in Pi with a 72k context window, was used to restore a late-1990s Windows game to a playable state on Linux.
-
-The task involved much more than launching the executable. It required investigating and resolving input problems, diagnosing a black 3D world, tracing graphics API behaviour, inspecting shaders and textures, building instrumentation, correcting visual effects and producing a working launcher and documentation.
-
-The supplied session log provides a substantial activity record:
-
-| Measure | Observed |
-|---|---:|
-| Session log | 96.5 MiB |
-| JSONL records | 8,933 |
-| Assistant responses | 3,671 |
-| Tool-call invocations | 3,503 |
-| Bash calls | 2,596 |
-| File-read calls | 280 |
-| VC checkpoint records | 201 |
-| Completed continuation transitions | 120 |
-| Characters in branch summaries | 970,652 |
-| Aggregate token accounting | 133.65 million |
-
-The aggregate token figure represents cumulative accounting across model requests, not a single context window or unique tokens.
-
-The task produced a playable game with hardware-accelerated 3D rendering, corrected input behaviour and upscaled textures. The project also included extensive diagnostic work, including a 702 MB graphics trace, a 1.6-million-line API-call dump and a custom 32-bit runtime instrumentation shim.
-
-The session demonstrates repeated use of VC for exactly the kind of work that creates context pressure: many independent but related investigations, with important technical findings, environmental details, failed approaches and changing priorities.
-
-The continuation payloads preserved verified facts, rejected hypotheses, created files, current runtime state and concrete next steps.
-
-There was no matched regular-compaction control, so this case study cannot establish a percentage improvement or prove that RC would have failed. It does, however, demonstrate that VC operated at substantial scale during a real engineering project and materially enabled the repeated transitions required to sustain the work.
-
-The case study also records an actual context-overflow regression during VC 1.0.12, which motivated the emergency-zone improvements in subsequent releases. This is useful engineering evidence: the safety mechanism was hardened in response to a real failure rather than being designed only around the synthetic benchmark.
+The modeled context-cost figures are reconstructed estimates using an inferred cached/uncached token split, not direct cache telemetry.
 
 ---
 
-## 7. Development and release validation
+## 4. The RC6 control and testing methodology
 
-The benchmark's release samples should be interpreted in the context of the project's development process.
+An important addition to the comparison is RC6, a repeat of regular compaction using the updated harness.
 
-Each published VC run is the first benchmark attempt made with the exact code and instructions promoted for that release. The results are not selected from multiple runs of identical released software.
+It scored 90.86, comfortably within the historical RC1–RC5 composite range.
 
-When a regression appears during development — for example, a context overflow, undesirable agent behaviour or confusion about instructions — the owner investigates the responsible behaviour, often asking the agent to identify the precise instruction that produced it.
+Its failure characteristics also remained consistent with the earlier regular-compaction runs, including incomplete chapter-field reproduction and recurring factual and multi-hop mistakes.
 
-The issue is then reproduced through session-tree jumps, fixed and tested repeatedly. A correction is accepted only after the problematic behaviour has been successfully reproduced as resolved at least five consecutive times. The implementation is then frozen and promoted.
+This control is valuable for two reasons.
 
-Development runs made against code or instruction sets that were subsequently changed are not treated as benchmark runs of the final release. This is normal iterative software development, not selection of the highest score from identical experimental conditions.
+First, the regular-compaction results are not simply the product of comparing old harness behaviour against a newer implementation. The control demonstrates that regular compaction continues to exhibit essentially the same limitations after multiple harness updates.
 
-For transparency, the release-validation process and exclusion criteria should remain documented. Intermediate development attempts should not be mixed into the scored release cohort, because they represent different versions of the software.
+Second, it provides an additional check against cherry-picking concerns. The result remains within the original regular-compaction cohort even though the harness has evolved.
 
-The benchmark remains observational rather than a randomized laboratory trial. Its strength is the repeated evidence across successive frozen releases and the clear separation between the observed RC and VC score distributions.
+RC6 also completed substantial retrieval work: 41.9 full-book equivalents, the highest value in the entire benchmark. Despite that effort, its score remained below every VC run.
 
----
+The testing effort deserves consideration as well. A regular-compaction run takes approximately an hour or more. The six RC runs alone represent approximately 6 hours and 46 minutes of execution, before benchmark evaluation and score adjudication.
 
-## 8. Limitations and interpretation
+This is a meaningful testing investment rather than a cheap benchmark that can be repeated dozens of times without consequence.
 
-The evidence is compelling, but its scope should remain clear.
+The modest cohort sizes should therefore be considered in the context of the actual experimental cost.
 
-- The structured book benchmark uses one source, one task and one primary local-model configuration. It is not a general measure of intelligence or coding ability.
-- The Luna window experiment has one scored run per context size. It identifies an interesting performance curve but does not statistically locate a universal optimum.
-- The 72k Luna RC control required prompt changes to obtain a valid run. The result is operationally important, but it does not isolate the context-management strategy from every instruction-level difference.
-- There is no scored 48k regular-compaction control. Estimates of the cost or failure probability of such a run are operational extrapolations, not measured values.
-- The Hell-Copter project has no matched regular-compaction control, and the session log does not independently validate every technical conclusion or code change.
-- Continuation quality remains model-dependent. VC gives the agent control over what survives, but it cannot guarantee that every handover is complete or correct.
+The release-validation process also distinguishes between development iterations and frozen candidate runs. When a regression is discovered during development, the implementation or instructions are corrected and the resulting new version is tested separately. Intermediate runs from superseded implementations are not mixed into the final release cohort.
 
-These limitations do not undermine the central results. They define the boundary between what has been measured, what has been demonstrated operationally and what remains a hypothesis for further testing.
+This is iterative software development, not selecting the highest score from repeated attempts with identical software.
+
+RC6 provides an additional independent control for the stability of the comparison.
 
 ---
 
-## 9. Overall evaluation
+## 5. Development beyond the benchmark
 
-VC has demonstrated a meaningful advantage in the tested long-horizon workload.
+The extension has also evolved considerably in its implementation.
 
-The book benchmark shows a repeatable score separation between the six RC runs and the seven runs of VC 1.0.15. The difference is not confined to one narrow question type: it includes structured chapter reproduction, character coverage and factual retrieval.
+Recent releases have introduced improvements in several areas:
 
-The updated runtime comparison shows approximately 53% less elapsed time and 32% less active time for VC 1.0.15. The results also show substantially fewer repeated retrieval passes and lower tool-call volume.
+- More reliable headless and subagent operation, including separate context thresholds for subagents.
+- Pagination of Codemode output, allowing the same large-output handling strategy to extend beyond ordinary tool results.
+- More reliable continuation payload delivery for models that struggle to interpret branch summaries chronologically.
+- Improved handling of hard-limit and emergency-zone conditions, including preventing runaway reasoning from consuming the space required for a forced checkpoint.
+- Safer handling of file mutations, preventing an emergency interruption from discarding a write or edit that has not yet reached disk.
+- Better forced-jump output budgeting and more detailed configuration validation.
 
-The Luna experiment demonstrates that VC can complete the task under a 48k context cap, that the best measured window in this experiment is 72k rather than 128k, and that regular compaction at the same 72k cap produced a materially worse result at considerably greater elapsed time and provider-reported cost.
+These improvements address real operational failure modes rather than simply changing benchmark instructions.
 
-The Hell-Copter session demonstrates the operational side of the architecture: a relatively small local model can sustain a technically complex reverse-engineering effort through many context transitions, preserve negative findings and eventually deliver a working result.
+They are particularly relevant because context management is not useful if a checkpoint transition itself can fail, interrupt an unfinished file operation or leave a model confused about which user request remains authoritative.
 
-### Why conventional compaction is structurally disadvantaged
+The book benchmark does not independently isolate the contribution of each implementation change. Their importance is in improving the reliability and applicability of the underlying architecture.
 
-The advantage of VC is not merely that it writes a different summary.
+The extension's implementation and release history are available in the [GitHub repository](https://github.com/niker/pi-voluntary-compaction) and its [release notes](https://github.com/niker/pi-voluntary-compaction/releases).
 
-Conventional reactive compaction waits for accumulated context pressure and then reconstructs the active conversation. VC can deliberately renew the working context whenever the agent reaches a meaningful task boundary, changes direction or recognizes that accumulated context is no longer useful.
+---
 
-For long-horizon tasks that repeatedly encounter context pressure, this is a structural advantage. VC can repeatedly return to a low-utilization state and avoid keeping old conversational material in the active window. Conventional compaction, as tested here, does not provide the same proactive checkpoint-and-handover workflow.
+## 6. Additional evidence and limitations
 
-It would be too broad to claim that every conceivable system called compaction must always be slower or less accurate. A hypothetical system that also performs deliberate task-boundary resets and model-directed handovers would be adopting much of the same architecture. The measured conclusion is stronger and more useful than an unqualified universal claim: **the tested conventional compaction workflow consistently underperformed VC on the long-horizon workload, while VC provides capabilities that reactive compaction does not provide by default.**
+There are two further pieces of evidence worth considering.
 
-### Final verdict
+### The limited-context cloud experiment
 
-Pi Voluntary Compaction is a credible alternative context-management architecture, not merely a compaction prompt or a summarization optimization.
+An exploratory experiment tested VC with 48k, 72k and 128k context windows using a hosted model.
 
-Its core insight is that the agent should control the lifetime of its working context. Historical conversation should not accumulate indefinitely simply because it exists. The agent should carry forward what it needs, discard what it does not, and be able to refresh its working state before the context becomes saturated.
+The 72k configuration performed best among the three VC runs, while both smaller and larger windows produced worse results.
 
-The available results show that this approach can translate into better information preservation, faster completion and more efficient use of context. The Luna experiment further suggests that a carefully managed moderate context window can outperform a substantially larger one.
+This suggests that context-window size is not a simple more-is-better variable. The amount of available context and the way it is managed both matter.
 
-The real-world engineering case study demonstrates that the design is useful beyond synthetic retrieval tasks.
+A same-window 72k regular-compaction run produced a higher composite score than the 72k VC run (91.79 versus 88.51). However, this is not a clean strategy comparison: the prompts differ, and the surviving RC result was the third attempt after two context overflows.
 
-**VC changes the objective from preserving as much conversation as possible to preserving the knowledge required to continue the work.**
+It also required substantially more time and context cost.
 
-That is its central contribution, and the benchmark results provide substantial evidence that the distinction matters.
+This experiment should therefore be treated as exploratory evidence, not as a statistically reliable reversal of the local-model benchmark. It does demonstrate that VC is not guaranteed to win every individual configuration or model comparison.
+
+### Real-world engineering workload
+
+A separate reverse-engineering project demonstrates the operational application of VC.
+
+The Hell-Copter restoration generated a 96.5 MiB Pi session log, with 120 completed continuation transitions and approximately 133.65 million cumulative input and output tokens across model requests.
+
+The work resulted in a playable restoration of a classic Windows game under Linux, using a local Qwen-family model with a 72k context window.
+
+There is no matched regular-compaction control, so this cannot establish a percentage performance advantage.
+
+It nevertheless demonstrates that checkpointing is practical beyond synthetic retrieval tasks, including technically demanding work involving many investigations, large outputs, changing priorities and extensive tool usage.
+
+### General limitations
+
+The benchmark remains specific to one source, one task and one local-model configuration. It is not a general intelligence or coding benchmark.
+
+The runs are observational rather than randomized experiments. RC6 reduces concerns about harness changes, but does not eliminate every possible confound.
+
+The modeled cost figures are estimates, and the exploratory cloud experiment contains prompt and survivorship confounds.
+
+Finally, VC depends on the model's ability to prepare adequate continuation payloads. An incomplete or incorrect handover can still propagate errors into subsequent work.
+
+These qualifications define the scope of the evidence. They do not negate the clear separation observed in the primary benchmark.
+
+---
+
+## 7. Overall evaluation
+
+Pi Voluntary Compaction demonstrates a meaningful improvement in long-horizon context management for the tested local-model workload.
+
+The most compelling evidence is the combination of three independently relevant observations:
+
+1. **Information preservation:** All six latest VC runs outperform all six regular-compaction runs, with a 6.23-point average composite advantage. The chapter-extraction component reaches 100% consistently.
+
+2. **Execution efficiency:** The latest VC cohort completes the same assignment approximately 44% faster, while performing fewer assistant turns, fewer tool calls and substantially less repeated retrieval.
+
+3. **Reliability across harness changes:** RC6 confirms that regular compaction retains its historical failure characteristics on the updated harness. Meanwhile, the latest VC cohort maintains its high scores without regression.
+
+The results also show that improvements are approaching a natural limit. Factual retrieval and chapter extraction are already close to their scoring ceilings, while the remaining recurring errors are concentrated in more difficult interpretation and entity-disambiguation tasks.
+
+It would be premature to claim that VC universally outperforms every form of conversation compaction. A system that independently implements voluntary task-boundary resets, agent-directed handovers and controlled output retrieval would already incorporate much of VC's underlying architecture.
+
+The relevant comparison is with conventional reactive compaction as actually tested.
+
+Against that baseline, the evidence is compelling.
+
+**Final verdict**
+
+Pi Voluntary Compaction is a credible alternative context-management architecture for long-running agentic workloads.
+
+Its main contribution is not better summarization. It is giving the agent control over the lifetime of its working context, the information that survives a transition and the timing of that transition.
+
+The latest benchmark results reinforce the original architectural proposition: preserving everything is not necessarily the best way to preserve knowledge.
+
+In the tested environment, allowing the agent to deliberately discard obsolete working context while carrying forward the information it needs produces better results in considerably less time.
+
+That is a substantial and increasingly well-supported result.
