@@ -19,15 +19,28 @@ Plus it's fully transparent and automatic (no meat proxy), the agent decides wha
 
 ## Benchmarks and case-studies
 
-I used a custom benchmark to test processing of large outputs in comparison to regular compaction, the benchmark assignment and results are available in the repo but the source material used is copyrighted.
-I have given the complete benchmark to GPT for objective critique and assesment: 
+### General assessment
+For an assessment of the technology, its real world applications and the methodology behind its development, read:
 
-[Chat GPT Assesment of the custom benchmark and results](./case-studies/book-bench/bench-gpt-assesment.md)
+[VC Technology Assessment](./case-studies/vc-technology-assessment.md)
 
 
-For those of you that care about real work results, here is another summary of a 96.5MB session log from my REA game restoration of a classic game Hell-Copter, done on Qwen 3.8 Flash Next Q3_S finetune with only 72k context, most of the work was done over two nights. Game was inoperable for 25 years and had significant 3D issues even after it was first successfully launched. It is now functional, perfectly playable with upscaled textures.
+### Controlled benchmark
+I developed a custom benchmark to test processing of large outputs in comparison to regular compaction, the benchmark assignment and results are available in the repo but the source material used is copyrighted.
+I have given the complete benchmark to GPT for independent critique and assessment: 
 
-[Chat GPT Assesment of the restoration of Hell-Copter game](./case-studies/rea-hellcopter/rea-hellcopter-session-log-analysis.md)
+[Assessment of the custom benchmark and results](./case-studies/book-bench/bench-gpt-assesment.md)
+
+
+### Real-world case study: Hell-Copter restoration
+
+A 96.5 MiB Pi session log documenting the reverse-engineering and restoration of a classic game, performed using Qwen 3.8 Flash Next Q3_S with a 72k context window.
+
+The same persistent session has since grown to **206.6 MB**, excluding the Windows compatibility branch.
+
+The game now runs on Kubuntu and Windows at 30/60/90 FPS, with faithful original physics and difficulty, working videos and upscaled textures.
+
+[Hell-Copter restoration: session analysis](./case-studies/rea-hellcopter/rea-hellcopter-session-log-analysis.md)
 
 
 ---
