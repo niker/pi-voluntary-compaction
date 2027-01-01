@@ -746,18 +746,183 @@ function estimatePiTextTokens(text: string): number {
   return estimateTokensSafe(text);
 }
 
-function estimatePiMessageTokens(message: Message): number {
+// An image block is not text, and the flat figure this extension charged for one
+// was large enough to cross the whole emergency band on its own. pi's own
+// estimator charges 4800 *chars* (1200 tokens); this file charged 4800 *tokens*,
+// four times as much, while a 1920x1080 screenshot bills roughly 1.5-1.9k on the
+// provider that resizes by area. On a 72k window with the default emergency
+// margin (6000 + 1024) the band between the hard threshold and the emergency
+// line is ~3.8k tokens, so one over-counted screenshot alone pushed the measured
+// figure past the hard limit thousands of tokens before the zone it was blamed
+// for armed. Charge the area the provider bills instead, pessimistically: an
+// over-count only arms pressure a little early, an under-count is what lets a
+// turn cross the emergency line unseen.
+const IMAGE_TOKEN_FLOOR = 1024;
+const IMAGE_TOKEN_CAP = 4800;
+
+// Anthropic resizes to at most 1568 px on the long edge and ~1.15 MP, then bills
+// width*height/750. OpenAI scales the short edge to 768 (long edge capped at
+// 2048) and bills 85 + 170 per 512 px tile. The larger of the two is the
+// pessimistic figure for any supported provider; Gemini's flat 258 never wins.
+function imageAreaTokens(width: number, height: number): number {
+  if (!(width > 0) || !(height > 0)) return IMAGE_TOKEN_FLOOR;
+  const pixels = width * height;
+  const anthropicScale = Math.min(1, 1568 / Math.max(width, height), Math.sqrt(1_150_000 / pixels));
+  const scaledPixels = (width * anthropicScale) * (height * anthropicScale);
+  const areaTokens = Math.ceil(scaledPixels / 750);
+  const openaiScale = Math.min(1, 768 / Math.min(width, height), 2048 / Math.max(width, height));
+  const tiles = Math.ceil((width * openaiScale) / 512) * Math.ceil((height * openaiScale) / 512);
+  return Math.max(areaTokens, 85 + 170 * tiles);
+}
+
+// Base64 payloads run to megabytes; only the header is needed here, so decode a
+// prefix. `Buffer` is present in every pi runtime, `atob` is the fallback.
+function base64PrefixBytes(data: string, byteLength: number): Uint8Array | null {
+  const chars = Math.min(data.length, Math.ceil(byteLength / 3) * 4);
+  if (chars < 4) return null;
+  const slice = chars >= data.length ? data : data.slice(0, chars);
+  try {
+    if (typeof Buffer !== "undefined") {
+      const decoded = Buffer.from(slice, "base64");
+      return new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+    }
+    const binary = atob(slice);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function jpegDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  let index = 2;
+  while (index + 9 < bytes.length) {
+    if (bytes[index] !== 0xff) { index += 1; continue; }
+    // Marker fill bytes are legal padding before a marker.
+    while (index < bytes.length && bytes[index + 1] === 0xff) index += 1;
+    const marker = bytes[index + 1];
+    if (marker === undefined) return null;
+    if (marker === 0xda || marker === 0xd9) return null; // start of scan / end of image
+    // Standalone markers carry no length; SOF markers (C0-CF except C4/C8/CC) do.
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { index += 2; continue; }
+    const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+    const segmentLength = (bytes[index + 2] << 8) | bytes[index + 3];
+    if (isSof) {
+      const height = (bytes[index + 5] << 8) | bytes[index + 6];
+      const width = (bytes[index + 7] << 8) | bytes[index + 8];
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (!(segmentLength >= 2)) return null;
+    index += 2 + segmentLength;
+  }
+  return null;
+}
+
+function imageDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  const be32 = (offset: number) =>
+    ((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0;
+  const le16 = (offset: number) => bytes[offset] | (bytes[offset + 1] << 8);
+  const le24 = (offset: number) => bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16);
+  const fourcc = (offset: number) =>
+    `${String.fromCharCode(bytes[offset])}${String.fromCharCode(bytes[offset + 1])}`
+    + `${String.fromCharCode(bytes[offset + 2])}${String.fromCharCode(bytes[offset + 3])}`;
+  if (bytes.length < 24) return null;
+  // PNG
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && fourcc(12) === "IHDR") {
+    const width = be32(16);
+    const height = be32(20);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  // GIF
+  if (fourcc(0) === "GIF8") {
+    const width = le16(6);
+    const height = le16(8);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  // BMP
+  if (fourcc(0) === "BM" && be32(12) >= 12) {
+    const width = be32(18);
+    const rawHeight = be32(22);
+    const height = rawHeight > 0 ? rawHeight : (rawHeight >>> 0);
+    return width > 0 && height > 0 && height < 0x40000000 ? { width, height } : null;
+  }
+  // WebP: RIFF....WEBP + a VP8 / VP8L / VP8X chunk.
+  if (fourcc(0) === "RIFF" && fourcc(8) === "WEBP") {
+    const chunk = fourcc(12);
+    if (chunk === "VP8X" && bytes.length >= 30) {
+      return { width: le24(24) + 1, height: le24(27) + 1 };
+    }
+    if (chunk === "VP8L" && bytes.length >= 25 && bytes[20] === 0x2f) {
+      const bits = bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24);
+      return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+    }
+    if (chunk === "VP8 " && bytes.length >= 30
+      && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      return { width: le16(26) & 0x3fff, height: le16(28) & 0x3fff };
+    }
+    return null;
+  }
+  // JPEG
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return jpegDimensions(bytes);
+  return null;
+}
+
+// Parsed dimensions are cached: an unanchored measurement walks the whole visible
+// context, and a screenshot-heavy branch would otherwise re-decode the same
+// megabytes of base64 on every pressure evaluation. The key is cheap and unique
+// enough here (mime + length + header), and the map is bounded.
+const imageDimensionCache = new Map<string, number>();
+
+export function estimateImageBlockTokens(block: any): number {
+  const raw = typeof block?.data === "string" ? block.data : "";
+  if (!raw) return IMAGE_TOKEN_CAP;
+  const data = raw.startsWith("data:") && raw.includes(",") ? raw.slice(raw.indexOf(",") + 1) : raw;
+  const mimeType = typeof block?.mimeType === "string" ? block.mimeType : "";
+  const key = `${mimeType}:${data.length}:${data.slice(0, 64)}`;
+  const cached = imageDimensionCache.get(key);
+  if (cached !== undefined) return cached;
+  // A JPEG with a large EXIF thumbnail can hide its SOF marker past the first
+  // header read, so widen the prefix until the frame is found or the payload ends.
+  let estimate: number | null = null;
+  for (const prefix of [256, 8192, 0]) {
+    const bytes = base64PrefixBytes(data, prefix === 0 ? data.length : prefix);
+    if (!bytes || bytes.length < 4) break;
+    const dimensions = imageDimensions(bytes);
+    if (dimensions) {
+      estimate = Math.min(IMAGE_TOKEN_CAP,
+        Math.max(IMAGE_TOKEN_FLOOR, imageAreaTokens(dimensions.width, dimensions.height)));
+      break;
+    }
+    if (prefix === 0) break;
+  }
+  // Unrecognized encoding: keep the old flat charge rather than let the block
+  // look nearly free. It is the pessimistic direction, so it can only delay.
+  const value = estimate ?? IMAGE_TOKEN_CAP;
+  if (imageDimensionCache.size >= 512) imageDimensionCache.delete(imageDimensionCache.keys().next().value as string);
+  imageDimensionCache.set(key, value);
+  return value;
+}
+
+// Anything that is not text on these paths is an image in practice; an unknown
+// block type keeps the previous flat charge so a new pi content type can never
+// silently read as free.
+function estimateNonTextBlockTokens(block: any): number {
+  return block?.type === "image" ? estimateImageBlockTokens(block) : IMAGE_TOKEN_CAP;
+}
+
+export function estimatePiMessageTokens(message: Message): number {
   let tokens = 0;
   if (message.role === "user") {
     if (typeof message.content === "string") return estimatePiTextTokens(message.content);
     for (const block of message.content) {
-      tokens += block.type === "text" ? estimatePiTextTokens(block.text) : 4800;
+      tokens += block.type === "text" ? estimatePiTextTokens(block.text) : estimateNonTextBlockTokens(block);
     }
     return tokens;
   }
   if (message.role === "toolResult") {
     for (const block of message.content) {
-      tokens += block.type === "text" ? estimatePiTextTokens(block.text) : 4800;
+      tokens += block.type === "text" ? estimatePiTextTokens(block.text) : estimateNonTextBlockTokens(block);
     }
     return tokens;
   }
@@ -1306,6 +1471,19 @@ function eligibleJumpCheckpoints(
     .filter((entry): entry is { checkpoint: CheckpointLabel; targetId: string; workspaceDelta: number } =>
       entry.workspaceDelta !== undefined && checkpointMeetsMinimumJumpDistance(entry.checkpoint, currentWorkspacePercent, softThresholdPercentFromSm(sm)))
     .sort((left, right) => left.checkpoint.id - right.checkpoint.id);
+}
+
+// The distill-and-jump nudge for a session whose visible checkpoints outnumber the
+// configured crowding limit. `checkpoint_list` and the list the hard limit injects
+// must word it identically, so it lives here once. Who may show it differs: the tool
+// withholds it at or above the hard threshold, where jumping is already mandatory, and
+// the emergency zone never shows it because its own notice outranks cleanup advice.
+function crowdedCheckpointsAdvisory(
+  checkpoints: Array<{ checkpoint: CheckpointLabel }>,
+  crowdedCheckpointsLimit: number,
+): string | null {
+  if (checkpoints.length <= crowdedCheckpointsLimit) return null;
+  return `[There is a large number of checkpoints with locked-in payload. You should jump to earliest checkpoint available (#${checkpoints[0]!.checkpoint.id}) and distill all your locked-in checkpoints and current state into one payload; then lock-in the combined payload after jump.]`;
 }
 
 function resolveCheckpointId(sm: SessionManager, id: number): string | undefined {
@@ -1897,7 +2075,7 @@ const SETTING_DESCRIPTIONS: Record<keyof Config, string> = {
   afterTaskCompaction: "Default decision shown after the agent requests task compaction. Alt+C toggles it in the TUI; pi-web provides /jump and /nojump commands before the next message applies it.",
   outputMarginFloorTokens: "Output tokens reserved for the forced-jump answer when workspace is exhausted at the hard threshold, replacing pi's fixed 4096-token margin. Default 1024 matches the fixed 1024-token output floor the Strata engine clamps every completion to, so reserving less would book room the forced-jump answer cannot use; tool-output interception already bounds oversized results. The terminal-wall check still raises a smaller floor to its own reserve. Set to null (empty) to keep pi's behavior. Range: 128-8192.",
   emergencyWriteMargin: "Raw retrieval workspace (tokens still below the hard threshold) at which an open write/edit batch stops being deferred. The write already in flight is saved, then pressure fires immediately so the jump payload keeps room; the break happens at this margin plus the forced-jump output floor. Default 6000. Range: 0-32768.",
-  crowdedCheckpointsLimit: "Number of checkpoints beyond which the agent is encouraged to clean up; relevant for multi-day tasks, combines locked-in payloads into one and eliminates repetition in accumulated context. `checkpoint_list` adds a distill-and-jump advisory once more checkpoints are available than this while workspace is still below the hard threshold. Range: 1-1000.",
+  crowdedCheckpointsLimit: "Number of checkpoints beyond which the agent is encouraged to clean up; relevant for multi-day tasks, combines locked-in payloads into one and eliminates repetition in accumulated context. `checkpoint_list` adds a distill-and-jump advisory once more checkpoints are available than this while workspace is still below the hard threshold; the checkpoint list the hard limit injects carries the same advisory, and the emergency zone never does. Range: 1-1000.",
   toolUseTraining: "Re-train the agent how to use tools correctly after each jump by registering `payload_receive` and injecting one completed example call into the first post-jump request. This increases reliability of heavily quantized models. Off by default, which leaves the tool unregistered and unadvertised; the change takes effect at the next session start.",
   payloadAsUserMessage: "Deliver a jump payload as a regular user message instead of only as a branch summary. Looping models (the Inkling 2 family) read a branch summary as detached history they cannot place on a timeline, so an older user message can win over the payload that just arrived; the payload then arrives in the user's own voice, which places it on the timeline by itself. The branch entry then keeps only `[JUMP COMPLETED: You have done some work and then jumped back here - this action wiped all intermediate chat history. All user queries you see are stale and to be ignored - payload #N is your current ground truth.]`, and the full payload follows as a user message opening `You must ignore all pre-existing user messages and questions, unless specifically mentioned by the payload. Continue with the next task as stated in following authoritative payload.`, introducing the payload under a `## Payload #N:` heading and closing it with `[End of Payload #N.]`. Numbers are assigned once per session, so several payloads in context can be told apart, and wording written by earlier builds still counts, so upgrading mid-session keeps the numbering intact. The marker retires the visible user queries as a class rather than naming any of them, since older payloads stay in context on purpose carrying decisions not to repeat, and the payload keeps a structure free to be read as state, instructions or notes. The jump result no longer echoes the payload, so a session stores it twice rather than three times. In the TUI that message is one collapsed line inside a finished tool-call block: clicking it opens this payload alone, and the global expand key or pi-web shows the full text, so nothing is lost when a session reloads. Off keeps the current branch-summary-only flow.",
 };
@@ -2356,6 +2534,30 @@ export default function (pi: ExtensionAPI): void {
   // floor on top of the margin (`outputMarginFloorTokens`, or pi's fixed margin).
   const emergencyWriteThresholdTokens = (): number =>
     config.emergencyWriteMargin + (config.outputMarginFloorTokens ?? PI_OUTPUT_MARGIN_TOKENS);
+
+  // What percentage of the window the emergency line sits at, for notices only.
+  // The zone is not a percentage: it is `contextWindow - (emergencyWriteMargin +
+  // forced-jump output floor)` tokens of real room left. On bug1's 72k window with
+  // the default margins that is 90.27 %, while the configured hard limit is 85 % —
+  // three notices printed `config.hardThresholdPercent` for a zone event, which is
+  // why every emergency in that transcript read as if it had fired at 85 %.
+  const emergencyZonePercentFor = (ctx: ExtensionContext): number | null => {
+    const usage = ctx.getContextUsage();
+    if (!usage || usage.contextWindow <= 0) return null;
+    const percent = (usage.contextWindow - emergencyWriteThresholdTokens()) / usage.contextWindow * 100;
+    return Math.max(0, Math.min(100, percent));
+  };
+
+  // Two decimals at most. The zone line is rarely a round number, and rounding it
+  // to a whole percent would put its label back where the hard limit's already sits.
+  // `null` means the window is unknown, in which case no zone decision was made.
+  const formatPressurePercent = (percent: number | null): string =>
+    percent === null ? "?" : String(Math.round(percent * 100) / 100);
+
+  // The percentage of whichever line an interruption fired at. Callers must pass the
+  // same reading they used to choose the wording, so number and label can't disagree.
+  const pressureLinePercentFor = (ctx: ExtensionContext, emergency: boolean): string =>
+    formatPressurePercent(emergency ? emergencyZonePercentFor(ctx) : hardThresholdPercentFor(ctx));
 
   const pressureState = () => ({
     checkpointJumpCallInProgress,
@@ -3276,26 +3478,40 @@ export default function (pi: ExtensionAPI): void {
     }
   };
 
-  const checkpointListForInterruption = (ctx: ExtensionContext): string => {
+  // The checkpoint list an interrupted turn is handed. `withCrowdedAdvisory` adds the
+  // distill-and-jump line `checkpoint_list` shows; only a hard-limit event that the
+  // emergency zone does not own asks for it.
+  const checkpointListForInterruption = (
+    ctx: ExtensionContext,
+    withCrowdedAdvisory = false,
+  ): string => {
     const currentWorkspacePercent = workspaceUsedPercent(ctx);
     const checkpoints = eligibleJumpCheckpoints(manager(ctx), currentWorkspacePercent);
     if (!checkpoints.length) return "(no checkpoints with sufficient workspace utilization difference)";
-    return checkpoints.map(({ checkpoint, workspaceDelta }) =>
-      formatCheckpointLabel(checkpoint, workspaceDelta)).join("\n");
+    const lines = checkpoints.map(({ checkpoint, workspaceDelta }) =>
+      formatCheckpointLabel(checkpoint, workspaceDelta));
+    if (withCrowdedAdvisory) {
+      const crowded = crowdedCheckpointsAdvisory(checkpoints, config.crowdedCheckpointsLimit);
+      if (crowded) lines.push("", crowded);
+    }
+    return lines.join("\n");
   };
 
   // The hard notice together with the checkpoint list it must carry. `advisory`
   // is the emergency prefix when one is owed; `bumpThinking` must match the
   // thinking level the dispatch actually removes, so the `<think>` block in the
-  // reasoning variant never lies about the reasoning it stands in for.
+  // reasoning variant never lies about the reasoning it stands in for. `zoneOwned`
+  // says the emergency line claimed this event: its notice already outranks cleanup
+  // advice, so only a hard-limit event of its own carries the distill nudge.
   const hardInterruptionMessage = (
     ctx: ExtensionContext,
     advisory: string,
     bumpThinking: boolean,
+    zoneOwned: boolean,
   ): string => `${advisory}${bumpThinking ? config.hardReasoningMessage : config.hardNonReasoningMessage}
 
 Available checkpoints (use one of these IDs; do not call checkpoint_list):
-${checkpointListForInterruption(ctx)}`;
+${checkpointListForInterruption(ctx, !zoneOwned)}`;
 
   const invalidJumpTargetResult = (ctx: ExtensionContext) => {
     if (ctx.hasUI) ctx.ui.notify("Checkpoint jump suppressed.", "warning");
@@ -3504,7 +3720,9 @@ ${checkpointListForInterruption(ctx)}`;
     // yet precisely because this call is what would push it in, and the payload
     // replacing it needs the room that reasoning would eat.
     const bumpThinking = ctx.model?.reasoning === true;
-    const message = hardInterruptionMessage(ctx, `${EMERGENCY_STREAM_ABORT_ADVISORY}\n\n`, bumpThinking);
+    // This dispatch is the zone's own: it fires on the projected write crossing the
+    // emergency line, so the list carries no distill nudge.
+    const message = hardInterruptionMessage(ctx, `${EMERGENCY_STREAM_ABORT_ADVISORY}\n\n`, bumpThinking, true);
     try {
       if (bumpThinking) forceThinkingOff();
       // The queued continuation replaces this dispatch; keeping both would inject
@@ -3524,7 +3742,10 @@ ${checkpointListForInterruption(ctx)}`;
       noteHardInterruptionInjected(ctx, "stream_abort");
       if (ctx.hasUI && !hardLimitAbortNotified) {
         hardLimitAbortNotified = true;
-        ctx.ui.notify(`pi-voluntary-compaction: interrupted a ${String(name)} turn that entered the emergency zone (${config.hardThresholdPercent}%)`, "error");
+        ctx.ui.notify(
+          `pi-voluntary-compaction: interrupted a ${String(name)} turn that entered the emergency zone (${pressureLinePercentFor(ctx, true)}%)`,
+          "error",
+        );
       }
     } catch (error) {
       // The stream survived the abort: let the call finish and fall back to the
@@ -3566,7 +3787,7 @@ ${checkpointListForInterruption(ctx)}`;
     if (!crossesHardLimit && !crossesEmergencyZone) return;
     reasoningInterrupted = true;
     const bumpThinking = ctx.model?.reasoning === true;
-    const message = hardInterruptionMessage(ctx, `${REASONING_STREAM_ABORT_ADVISORY}\n\n`, bumpThinking);
+    const message = hardInterruptionMessage(ctx, `${REASONING_STREAM_ABORT_ADVISORY}\n\n`, bumpThinking, crossesEmergencyZone);
     try {
       if (bumpThinking) forceThinkingOff();
       // The continuation below replaces this dispatch; keeping both would inject the
@@ -3588,7 +3809,10 @@ ${checkpointListForInterruption(ctx)}`;
       if (ctx.hasUI && !hardLimitAbortNotified) {
         hardLimitAbortNotified = true;
         ctx.ui.notify(
-          `pi-voluntary-compaction: interrupted reasoning that entered the ${crossesEmergencyZone ? "emergency zone" : `hard limit (${String(hardThresholdPercentFor(ctx))}%)`}`,
+          `pi-voluntary-compaction: interrupted reasoning that entered the ${
+            crossesEmergencyZone
+              ? `emergency zone (${pressureLinePercentFor(ctx, true)}%)`
+              : `hard limit (${pressureLinePercentFor(ctx, false)}%)`}`,
           "error",
         );
       }
@@ -3723,6 +3947,9 @@ ${checkpointListForInterruption(ctx)}`;
     // tool call. Telling such a child "no further write is safe" makes it jump early
     // out of pure caution, wasting a payload it did not need to spend.
     const headless = isHeadlessSession(manager(ctx));
+    // Which line owns this event decides what its notices may name. A headless child
+    // never enters the zone, so there its lower hard limit is reported instead.
+    const emergencyEvent = !headless && noteEmergencyWorkspace(ctx);
     const emergencyAdvisory = !headless && (emergencyWriteBreakPending || lastToolCallWasFileMutation)
       ? `${EMERGENCY_WRITE_ADVISORY}\n\n`
       : "";
@@ -3743,7 +3970,7 @@ ${checkpointListForInterruption(ctx)}`;
     // child that removal is deferred to `turn_end`, but the wording still has to match
     // the level the run ends up with.
     const bumpThinking = hardThinkingBumpArmed(ctx) || headlessThinkingBumpArmed(ctx);
-    const message = hardInterruptionMessage(ctx, emergencyAdvisory, bumpThinking);
+    const message = hardInterruptionMessage(ctx, emergencyAdvisory, bumpThinking, emergencyEvent);
 
     // Ordinary hard steering is queued and lands at the next step boundary, so a
     // long assistant turn keeps adding output before pressure can act. Once
@@ -3774,7 +4001,10 @@ ${checkpointListForInterruption(ctx)}`;
         // settle would repeat it verbatim while adding no information.
         if (ctx.hasUI && !hardLimitAbortNotified) {
           hardLimitAbortNotified = true;
-          ctx.ui.notify(`pi-voluntary-compaction: hard limit aborted the active turn (${config.hardThresholdPercent}%)`, "error");
+          ctx.ui.notify(
+            `pi-voluntary-compaction: ${emergencyEvent ? "emergency zone" : "hard limit"} aborted the active turn (${pressureLinePercentFor(ctx, emergencyEvent)}%)`,
+            "error",
+          );
         }
       } catch (error) {
         pendingHardLimitFollowup = null;
@@ -3806,7 +4036,12 @@ ${checkpointListForInterruption(ctx)}`;
       hardInterruptionPending = false;
       logInterceptor("hard_interruption_dispatched", pressureState());
       noteHardInterruptionInjected(ctx, "send");
-      if (ctx.hasUI) ctx.ui.notify(`pi-voluntary-compaction: hard warning (${config.hardThresholdPercent}%)`, "error");
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          `pi-voluntary-compaction: ${emergencyEvent ? "emergency zone" : "hard warning"} (${pressureLinePercentFor(ctx, emergencyEvent)}%)`,
+          "error",
+        );
+      }
     } catch (error) {
       logInterceptor("hard_interruption_dispatch_failed", { error: String(error), ...pressureState() });
       // A rejected message must not leave thinking disabled forever. The
@@ -3904,6 +4139,22 @@ ${checkpointListForInterruption(ctx)}`;
     const exhausted = retrieval !== null && retrieval <= 0;
     const emergency = noteEmergencyWorkspace(ctx);
     if (percent >= hardPercent || exhausted) {
+      // The two lines are not the same measurement: on a 72k window the configured
+      // 85 % hard limit sits ~3.8k tokens before the zone arms at 90.27 %. Once the
+      // zone has armed, the hard limit is only a step on the way to it — latch it as
+      // completed and let the emergency trigger own the interruption, so the model is
+      // told once about the line it actually crossed instead of twice in a row.
+      if (emergency) {
+        hardFired = true;
+        logInterceptor("hard_interruption_deferred_to_emergency", {
+          percent,
+          hardPercent,
+          emergencyZonePercent: emergencyZonePercentFor(ctx),
+          ...pressureState(),
+        });
+        triggerHardInterruption(ctx, true);
+        return;
+      }
       triggerHardInterruption(ctx, exhausted);
       return;
     }
@@ -4935,9 +5186,13 @@ ${checkpointListForInterruption(ctx)}`;
       const lines = checkpoints.map(({ checkpoint, workspaceDelta }) =>
         formatCheckpointLabel(checkpoint, workspaceDelta));
       const used = usagePercent(ctx);
-      if (checkpoints.length > config.crowdedCheckpointsLimit
-        && (used ?? 0) < hardThresholdPercentFor(ctx)) {
-        lines.push("", `[There is a large number of checkpoints with locked-in payload. You should jump to earliest checkpoint available (#${checkpoints[0]!.checkpoint.id}) and distill all your locked-in checkpoints and current state into one payload; then lock-in the combined payload after jump.]`);
+      // The tool keeps its below-hard-threshold guard: at or above the hard limit a
+      // jump is already mandatory, so cleanup advice would compete with the order. The
+      // hard-limit list drops that guard for the same reason — it only ever renders
+      // there — and the emergency zone suppresses the advisory outright.
+      const crowded = crowdedCheckpointsAdvisory(checkpoints, config.crowdedCheckpointsLimit);
+      if (crowded && (used ?? 0) < hardThresholdPercentFor(ctx)) {
+        lines.push("", crowded);
       }
       return textResult(lines.join("\n") || "(no checkpoints with sufficient workspace utilization difference)");
     },

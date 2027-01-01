@@ -100,7 +100,7 @@ When the received payload is large and contained information is all relevant, yo
 - Lock-in the knowledge in just-received jump payload permanently by creating a new checkpoint.
 - The only way to free workspace is to jump back to an earlier checkpoint that had cleaner workspace.
 - Do not be conservative when sizing file `read` chunks regardless of workspace use, use a generous amount of lines when chunking (150-300); trust the guidance notices provided after using tools.
-- Your jumps must always target suitable checkpoints below 40% total utilization.
+- Your jumps must always target suitable checkpoints with less than 40% utilization.
 - Jump targets must balance jumping to low utilization while keeping previous locked-in payloads.
 - Creating a checkpoint after a large read without jumping first makes no sense.
 - Always prefer to use MCP tools in code mode if available, especially when searching or listing tools.

@@ -1,6 +1,6 @@
 {
   "name": "pi-voluntary-compaction",
-  "version": "1.0.19",
+  "version": "1.0.20",
   "description": "Agent-driven context management and garbage collection suite. No compaction is needed with this installed.",
   "license": "Apache-2.0",
   "repository": {
